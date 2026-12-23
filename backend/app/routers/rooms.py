@@ -1,0 +1,342 @@
+import random
+import string
+import time
+import uuid
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import desc
+from sqlalchemy.orm import Session
+from app.database import get_db
+from app.models import GameRoom, RaceSession, RoomParticipant, User
+from app.rate_limiter import rate_limit
+from app.redis_store import state_store
+from app.schemas import MatchmakingRequest, RoomCreateRequest, RoomJoinRequest, RoomReadyRequest
+from app.security import get_current_user
+from app.services.text_generator import generate_passage
+
+router = APIRouter(prefix="/api", tags=["rooms"])
+
+
+def _generate_room_code(db: Session) -> str:
+    chars = string.ascii_uppercase + string.digits
+    for _ in range(20):
+        code = "".join(random.choice(chars) for _ in range(6))
+        if not db.query(GameRoom).filter(GameRoom.code == code).first():
+            return code
+    return uuid.uuid4().hex[:6].upper()
+
+
+def serialize_room(room: GameRoom, db: Session) -> dict:
+    participants = []
+    for part in room.participants:
+        user = db.query(User).filter(User.id == part.user_id).first()
+        if not user:
+            continue
+        p = user.profile
+        participants.append({
+            "user_id": user.id,
+            "username": user.username,
+            "display_name": p.display_name if p else user.username,
+            "avatar": p.avatar if p else "apex",
+            "avatar_color": p.avatar_color if p else "#38bdf8",
+            "level": p.level if p else 1,
+            "is_bot": user.is_bot,
+            "is_ready": part.is_ready,
+            "is_host": user.id == room.host_id,
+            "vehicle_id": part.vehicle_id,
+            "vehicle_color": part.vehicle_color,
+            "progress": round(part.progress, 1),
+            "wpm": round(part.wpm, 1),
+            "accuracy": round(part.accuracy, 1),
+            "position": part.position,
+            "finished": part.finished,
+            "finish_time_seconds": part.finish_time_seconds,
+        })
+    participants.sort(key=lambda x: (not x["finished"], x["finish_time_seconds"] or 9999, -x["progress"]))
+    return {
+        "id": room.id,
+        "code": room.code,
+        "host_id": room.host_id,
+        "mode": room.mode,
+        "map_id": room.map_id,
+        "status": room.status,
+        "max_players": room.max_players,
+        "difficulty": room.difficulty,
+        "content_mode": room.content_mode,
+        "duration_seconds": room.duration_seconds,
+        "word_limit": room.word_limit,
+        "passage_text": room.passage_text,
+        "participants": participants,
+        "created_at": room.created_at.isoformat() if room.created_at else None,
+    }
+
+
+@router.post(
+    "/rooms/create",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit("room_create", max_requests=12, window_seconds=60))],
+)
+async def create_room(
+    payload: RoomCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    code = _generate_room_code(db)
+    text = generate_passage(
+        content_mode=payload.content_mode,
+        difficulty=payload.difficulty,
+        word_limit=payload.word_limit,
+        duration_seconds=payload.duration_seconds,
+        punctuation=payload.punctuation,
+        numbers=payload.numbers,
+        capitalization=payload.capitalization,
+    )
+    room = GameRoom(
+        code=code,
+        host_id=current_user.id,
+        mode="private",
+        map_id=payload.map_id,
+        status="waiting",
+        max_players=payload.max_players,
+        difficulty=payload.difficulty,
+        content_mode=payload.content_mode,
+        duration_seconds=payload.duration_seconds,
+        word_limit=payload.word_limit,
+        passage_text=text,
+    )
+    db.add(room)
+    db.flush()
+    db.add(RoomParticipant(
+        room_id=room.id,
+        user_id=current_user.id,
+        is_ready=True,
+        vehicle_id=current_user.profile.selected_vehicle_id,
+        vehicle_color=current_user.profile.vehicle_color,
+    ))
+    db.commit()
+    db.refresh(room)
+    serialized = serialize_room(room, db)
+    await state_store.set_room_state(room.code, {"status": room.status, "map_id": room.map_id})
+    return {"room": serialized}
+
+
+@router.post(
+    "/rooms/join",
+    dependencies=[Depends(rate_limit("room_join", max_requests=20, window_seconds=60))],
+)
+def join_room(
+    payload: RoomJoinRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    code = payload.code.strip().upper()
+    room = db.query(GameRoom).filter(GameRoom.code == code).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room code not found")
+    if room.status == "racing":
+        raise HTTPException(status_code=400, detail="Race is already in progress")
+
+    existing = (
+        db.query(RoomParticipant)
+        .filter(RoomParticipant.room_id == room.id, RoomParticipant.user_id == current_user.id)
+        .first()
+    )
+    if not existing:
+        if len(room.participants) >= room.max_players:
+            raise HTTPException(status_code=400, detail="Room is full")
+        db.add(RoomParticipant(
+            room_id=room.id,
+            user_id=current_user.id,
+            is_ready=False,
+            vehicle_id=current_user.profile.selected_vehicle_id,
+            vehicle_color=current_user.profile.vehicle_color,
+        ))
+        db.commit()
+        db.refresh(room)
+    return {"room": serialize_room(room, db)}
+
+
+@router.get("/rooms/active")
+def list_active_rooms(db: Session = Depends(get_db)):
+    rooms = (
+        db.query(GameRoom)
+        .filter(GameRoom.status.in_(["waiting", "countdown"]))
+        .order_by(desc(GameRoom.created_at))
+        .limit(12)
+        .all()
+    )
+    return {"rooms": [serialize_room(r, db) for r in rooms]}
+
+
+@router.get("/rooms/code/{code}")
+def get_room_by_code(code: str, db: Session = Depends(get_db)):
+    room = db.query(GameRoom).filter(GameRoom.code == code.strip().upper()).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    return {"room": serialize_room(room, db)}
+
+
+@router.post("/rooms/{code}/ready")
+def toggle_ready(
+    code: str,
+    payload: RoomReadyRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    room = db.query(GameRoom).filter(GameRoom.code == code.strip().upper()).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    part = (
+        db.query(RoomParticipant)
+        .filter(RoomParticipant.room_id == room.id, RoomParticipant.user_id == current_user.id)
+        .first()
+    )
+    if not part:
+        raise HTTPException(status_code=403, detail="Not a participant in this room")
+    part.is_ready = payload.is_ready
+    db.commit()
+    db.refresh(room)
+    return {"room": serialize_room(room, db)}
+
+
+@router.post("/rooms/{code}/start")
+def start_room_race(
+    code: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    room = db.query(GameRoom).filter(GameRoom.code == code.strip().upper()).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if room.host_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Only the room host can start the race")
+    room.status = "racing"
+    room.started_at = datetime.now(timezone.utc)
+    sess = RaceSession(
+        id=str(uuid.uuid4()),
+        mode=room.mode,
+        map_id=room.map_id,
+        room_code=room.code,
+        difficulty=room.difficulty,
+        content_mode=room.content_mode,
+        duration_seconds=room.duration_seconds,
+        word_limit=room.word_limit,
+        passage_text=room.passage_text,
+        created_by=current_user.id,
+    )
+    db.add(sess)
+    db.commit()
+    db.refresh(room)
+    return {"room": serialize_room(room, db), "session_id": sess.id}
+
+
+@router.post(
+    "/matchmaking/join",
+    dependencies=[Depends(rate_limit("matchmaking_join", max_requests=12, window_seconds=60))],
+)
+async def join_matchmaking(
+    payload: MatchmakingRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    await state_store.enqueue_matchmaking({
+        "user_id": current_user.id,
+        "username": current_user.username,
+        "map_id": payload.map_id,
+        "difficulty": payload.difficulty,
+        "joined_at": time.time(),
+    })
+
+    # Immediately pair queued players (or seed AI rivals for instant competitive racing)
+    queue = await state_store.list_matchmaking()
+    code = _generate_room_code(db)
+    text = generate_passage(
+        content_mode="sentences",
+        difficulty=payload.difficulty,
+        word_limit=0,
+        duration_seconds=payload.duration_seconds,
+    )
+    room = GameRoom(
+        code=code,
+        host_id=current_user.id,
+        mode="public",
+        map_id=payload.map_id,
+        status="waiting",
+        max_players=4,
+        difficulty=payload.difficulty,
+        content_mode="sentences",
+        duration_seconds=payload.duration_seconds,
+        word_limit=0,
+        passage_text=text,
+    )
+    db.add(room)
+    db.flush()
+
+    added_ids = {current_user.id}
+    db.add(RoomParticipant(
+        room_id=room.id,
+        user_id=current_user.id,
+        is_ready=True,
+        vehicle_id=current_user.profile.selected_vehicle_id,
+        vehicle_color=current_user.profile.vehicle_color,
+    ))
+    await state_store.dequeue_matchmaking(current_user.id)
+
+    for entry in queue:
+        if entry["user_id"] not in added_ids and len(added_ids) < 4:
+            other = db.query(User).filter(User.id == entry["user_id"]).first()
+            if other and other.profile:
+                db.add(RoomParticipant(
+                    room_id=room.id,
+                    user_id=other.id,
+                    is_ready=True,
+                    vehicle_id=other.profile.selected_vehicle_id,
+                    vehicle_color=other.profile.vehicle_color,
+                ))
+                added_ids.add(other.id)
+                await state_store.dequeue_matchmaking(other.id)
+
+    # Fill remaining grid slots with AI rival racers so matchmaking always starts fast
+    if len(added_ids) < 4:
+        bots = db.query(User).filter(User.is_bot.is_(True)).all()
+        random.shuffle(bots)
+        for bot in bots:
+            if len(added_ids) >= 4:
+                break
+            if bot.id not in added_ids:
+                db.add(RoomParticipant(
+                    room_id=room.id,
+                    user_id=bot.id,
+                    is_ready=True,
+                    vehicle_id=bot.profile.selected_vehicle_id,
+                    vehicle_color=bot.profile.vehicle_color,
+                ))
+                added_ids.add(bot.id)
+
+    sess = RaceSession(
+        id=str(uuid.uuid4()),
+        mode="public",
+        map_id=room.map_id,
+        room_code=room.code,
+        difficulty=room.difficulty,
+        content_mode=room.content_mode,
+        duration_seconds=room.duration_seconds,
+        word_limit=room.word_limit,
+        passage_text=room.passage_text,
+        created_by=current_user.id,
+    )
+    db.add(sess)
+    db.commit()
+    db.refresh(room)
+
+    return {
+        "matched": True,
+        "room": serialize_room(room, db),
+        "session_id": sess.id,
+    }
+
+
+@router.post("/matchmaking/leave")
+async def leave_matchmaking(current_user: User = Depends(get_current_user)):
+    await state_store.dequeue_matchmaking(current_user.id)
+    return {"left": True}

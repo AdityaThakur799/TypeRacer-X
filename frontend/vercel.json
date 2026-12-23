@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/((?!api/|ws/|assets/|favicon\\.svg|ads\\.txt).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

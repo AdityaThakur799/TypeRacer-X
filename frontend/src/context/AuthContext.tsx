@@ -1,0 +1,233 @@
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { apiFetch, getToken, setToken } from '../lib/api';
+import { soundEngine } from '../lib/audio';
+import { MapInfo, User, UserSettings, VehicleInfo } from '../types';
+
+export const DEFAULT_SETTINGS: UserSettings = {
+  test_duration: 60,
+  word_count: 25,
+  difficulty: 'medium',
+  language: 'en',
+  content_mode: 'sentences',
+  punctuation: false,
+  numbers: false,
+  capitalization: true,
+  custom_text: '',
+  caret_style: 'bar',
+  smooth_scrolling: true,
+  restart_shortcut: 'Tab+Enter',
+  camera_angle: 'chase',
+  opponent_count: 3,
+  race_difficulty: 'medium',
+  master_volume: 0.85,
+  music_volume: 0.4,
+  engine_volume: 0.65,
+  typing_volume: 0.8,
+  countdown_volume: 0.85,
+  finish_volume: 0.9,
+  error_volume: 0.65,
+  engine_sound_profile: 'default',
+  mute_all: false,
+  graphics_quality: 'high',
+  fps_limit: 60,
+  motion_blur: true,
+  shadows: true,
+  bloom: true,
+  camera_shake: true,
+  ui_scale: 1.0,
+};
+
+interface AuthContextValue {
+  user: User | null;
+  isGuest: boolean;
+  loading: boolean;
+  maps: MapInfo[];
+  vehicles: VehicleInfo[];
+  settings: UserSettings;
+  authView: 'welcome' | 'login' | 'register' | null;
+  openAuth: (mode: 'welcome' | 'login' | 'register') => void;
+  closeAuth: () => void;
+  login: (identifier: string, password: string) => Promise<void>;
+  register: (username: string, email: string, password: string, displayName?: string) => Promise<void>;
+  continueAsGuest: (nickname?: string) => Promise<void>;
+  logout: () => void;
+  refreshUser: () => Promise<void>;
+  refreshCatalog: () => Promise<void>;
+  updateSettings: (patch: Partial<UserSettings>) => Promise<void>;
+  updateProfile: (patch: Partial<User['profile']> & { username?: string }) => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [maps, setMaps] = useState<MapInfo[]>([]);
+  const [vehicles, setVehicles] = useState<VehicleInfo[]>([]);
+  const [settings, setSettings] = useState<UserSettings>(() => ({
+    ...DEFAULT_SETTINGS,
+    ...soundEngine.getStoredPrefs(),
+  }));
+  const [authView, setAuthView] = useState<'welcome' | 'login' | 'register' | null>(null);
+
+  const isGuest = Boolean(user?.is_guest);
+
+  const refreshCatalog = useCallback(async () => {
+    const [mRes, vRes] = await Promise.all([
+      apiFetch<{ maps: MapInfo[] }>('/maps'),
+      apiFetch<{ vehicles: VehicleInfo[] }>('/vehicles'),
+    ]);
+    setMaps(mRes.maps);
+    setVehicles(vRes.vehicles);
+  }, []);
+
+  const refreshUser = useCallback(async () => {
+    if (!getToken()) {
+      setUser(null);
+      return;
+    }
+    try {
+      const meRes = await apiFetch<{ user: User }>('/auth/me');
+      setUser(meRes.user);
+      if (!meRes.user.is_guest) {
+        const sRes = await apiFetch<{ settings: UserSettings }>('/settings');
+        const merged = { ...DEFAULT_SETTINGS, ...sRes.settings, ...soundEngine.getStoredPrefs() };
+        setSettings(merged);
+        soundEngine.updateSettings(merged);
+      }
+    } catch {
+      setToken(null);
+      setUser(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        await refreshCatalog();
+        await refreshUser();
+      } catch (err) {
+        console.error('Bootstrap error:', err);
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [refreshCatalog, refreshUser]);
+
+  const login = async (identifier: string, password: string) => {
+    const res = await apiFetch<{ access_token: string; user: User }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ identifier, password }),
+    });
+    setToken(res.access_token);
+    setUser(res.user);
+    setAuthView(null);
+    const [sRes] = await Promise.all([
+      apiFetch<{ settings: UserSettings }>('/settings'),
+      refreshCatalog(),
+    ]);
+    setSettings({ ...DEFAULT_SETTINGS, ...sRes.settings });
+    soundEngine.updateSettings(sRes.settings);
+  };
+
+  const register = async (username: string, email: string, password: string, displayName?: string) => {
+    const res = await apiFetch<{ access_token: string; user: User }>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username, email, password, display_name: displayName }),
+    });
+    setToken(res.access_token);
+    setUser(res.user);
+    setAuthView(null);
+    await refreshCatalog();
+  };
+
+  const continueAsGuest = async (nickname = 'Guest Pilot') => {
+    const safeName = nickname.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 24) || 'Guest Pilot';
+    const res = await apiFetch<{ access_token: string; user: User }>('/auth/guest', {
+      method: 'POST',
+      body: JSON.stringify({ nickname: safeName }),
+    });
+    setToken(res.access_token);
+    setUser({ ...res.user, is_guest: true });
+    setAuthView(null);
+    await refreshCatalog();
+  };
+
+  const logout = () => {
+    setToken(null);
+    setUser(null);
+    setAuthView('welcome');
+    soundEngine.stopRaceAudio();
+  };
+
+  const openAuth = (mode: 'welcome' | 'login' | 'register') => setAuthView(mode);
+  const closeAuth = () => {
+    if (user) setAuthView(null);
+  };
+
+  const updateSettings = async (patch: Partial<UserSettings>) => {
+    const next = { ...settings, ...patch };
+    setSettings(next);
+    soundEngine.updateSettings(next);
+    if (getToken() && user && !user.is_guest) {
+      const res = await apiFetch<{ settings: UserSettings }>('/settings', {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      });
+      setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
+      soundEngine.updateSettings(res.settings);
+    }
+  };
+
+  const updateProfile = async (patch: Partial<User['profile']> & { username?: string }) => {
+    if (user?.is_guest) {
+      // Update local guest display name/vehicle/map cleanly without DB profile error
+      setUser({
+        ...user,
+        profile: { ...user.profile, ...patch },
+      });
+      return;
+    }
+    const res = await apiFetch<{ user: User; access_token?: string }>('/users/profile', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+    if (res.access_token) {
+      setToken(res.access_token);
+    }
+    setUser(res.user);
+    await refreshCatalog();
+  };
+
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        isGuest,
+        loading,
+        maps,
+        vehicles,
+        settings,
+        authView,
+        openAuth,
+        closeAuth,
+        login,
+        register,
+        continueAsGuest,
+        logout,
+        refreshUser,
+        refreshCatalog,
+        updateSettings,
+        updateProfile,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+};
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
+  return ctx;
+}
