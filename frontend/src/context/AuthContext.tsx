@@ -143,14 +143,51 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const continueAsGuest = async (nickname = 'Guest Pilot') => {
     const safeName = nickname.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 24) || 'Guest Pilot';
-    const res = await apiFetch<{ access_token: string; user: User }>('/auth/guest', {
-      method: 'POST',
-      body: JSON.stringify({ nickname: safeName }),
-    });
-    setToken(res.access_token);
-    setUser({ ...res.user, is_guest: true });
-    setAuthView(null);
-    await refreshCatalog();
+    try {
+      const res = await apiFetch<{ access_token: string; user: User }>('/auth/guest', {
+        method: 'POST',
+        body: JSON.stringify({ nickname: safeName }),
+      });
+      setToken(res.access_token);
+      setUser({ ...res.user, is_guest: true });
+      setAuthView(null);
+      await refreshCatalog().catch(() => {});
+    } catch {
+      // Fallback: let guest play Solo, Practice & Weak Keys locally even if backend is unreachable
+      setToken(null);
+      setUser({
+        id: 0,
+        username: `guest_local`,
+        email: '',
+        is_bot: false,
+        is_guest: true,
+        profile: {
+          display_name: safeName,
+          avatar: 'bolt',
+          avatar_color: '#38bdf8',
+          bio: 'Guest racer',
+          country: 'GL',
+          level: 1,
+          xp: 0,
+          level_floor_xp: 0,
+          level_ceil_xp: 250,
+          total_races: 0,
+          wins: 0,
+          best_wpm: 0,
+          avg_wpm: 0,
+          avg_accuracy: 100,
+          total_words: 0,
+          total_time_seconds: 0,
+          daily_streak: 0,
+          selected_map_id: 'neon-cyber-city',
+          selected_vehicle_id: 'vx-gt',
+          vehicle_color: '#38bdf8',
+          vehicle_accent: '#f43f5e',
+          unlocked_vehicles: ['vx-gt', 'strada-coupe', 'pulse-bike'],
+        },
+      });
+      setAuthView(null);
+    }
   };
 
   const logout = () => {
