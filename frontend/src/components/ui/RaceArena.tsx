@@ -90,6 +90,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
   const mapObj = maps.find((m) => m.id === config.mapId);
   const mapName = mapObj?.name || config.mapId;
   const isMultiplayer = (config.mode === 'private' || config.mode === 'public') && Boolean(config.room);
+  const roomCode = config.room?.code || '';
   const isWeakKeysMode = config.contentMode === 'weak_keys';
 
   const [selectedDifficulty, setSelectedDifficulty] = useState(config.difficulty || 'medium');
@@ -156,8 +157,11 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
   const inputRef = useRef<HTMLInputElement>(null);
   const tabPressedRef = useRef(false);
   const statusRef = useRef(status);
+  const hudRef = useRef(hud);
+  const serverTickAtRef = useRef<number>(0);
 
   statusRef.current = status;
+  hudRef.current = hud;
   typedTextRef.current = typedText;
   passageRef.current = passage;
   physicsRef.current.cameraAngle = cameraAngle;
@@ -344,9 +348,41 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
     }
 
     soundEngine.startMusic(config.mapId);
-    setCountdown(3);
-    setStatus('countdown');
+    // Never overwrite a multiplayer race that already transitioned to 'racing' via WS
+    if (isMultiplayer) {
+      if (statusRef.current !== 'racing' && statusRef.current !== 'finished') {
+        if (config.room?.status === 'racing') {
+          setCountdown(null);
+          setStatus('racing');
+          statusRef.current = 'racing';
+          physicsRef.current.isRacing = true;
+          startTimeRef.current = performance.now();
+          soundEngine.playCountdown(true);
+          inputRef.current?.focus();
+        } else {
+          serverTickAtRef.current = performance.now();
+          setCountdown(3);
+          setStatus('countdown');
+          statusRef.current = 'countdown';
+        }
+      }
+    } else {
+      setCountdown(3);
+      setStatus('countdown');
+    }
   }, [config, isMultiplayer, selectedDifficulty, selectedDuration, settings, user]);
+
+  // Helper: idempotent transition into active multiplayer racing
+  const beginMultiplayerRace = useCallback(() => {
+    if (statusRef.current === 'racing' || statusRef.current === 'finished') return;
+    setCountdown(null);
+    setStatus('racing');
+    statusRef.current = 'racing';
+    physicsRef.current.isRacing = true;
+    startTimeRef.current = performance.now();
+    soundEngine.playCountdown(true);
+    inputRef.current?.focus();
+  }, []);
 
   // Auto-start multiplayer races; solo & practice show pre-race difficulty picker first!
   useEffect(() => {
@@ -360,62 +396,138 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Connect WebSocket for live multiplayer
+  // Connect WebSocket for live multiplayer (stable on roomCode only, with auto-reconnect!)
   useEffect(() => {
-    if (!isMultiplayer || !config.room) return;
-    const ws = new WebSocket(buildWsUrl(config.room.code));
-    wsRef.current = ws;
+    if (!isMultiplayer || !roomCode) return;
+    let active = true;
+    let reconnectTimer: number | null = null;
+    let retries = 0;
 
-    ws.onopen = () => {
-      if (config.room?.host_id === user?.id) ws.send(JSON.stringify({ type: 'start' }));
+    const syncRemoteParticipants = (participants: RoomParticipant[]) => {
+      setRoomParticipants(participants);
+      const others = participants.filter((p) => p.user_id !== user?.id);
+      others.forEach((p) => {
+        const key = String(p.user_id);
+        if (!physicsRef.current.racerSlots[key]) {
+          physicsRef.current.racerSlots[key] = {
+            speedKmh: 0,
+            accelState: 'cruise',
+            zOffset: 0,
+            swayOffset: 0,
+          };
+        }
+        const slot = physicsRef.current.racerSlots[key];
+        slot.speedKmh = Math.min(340, p.wpm * 2.4);
+        slot.zOffset = Math.max(-52, Math.min(18, -(p.progress - physicsRef.current.playerProgress) * 1.15));
+      });
+      setRacerBlueprints((prev) => {
+        const known = new Set(prev.map((b) => b.id));
+        const missing = others.filter((p) => !known.has(String(p.user_id)));
+        if (missing.length === 0) return prev;
+        return [
+          ...prev,
+          ...missing.map((p) => ({
+            id: String(p.user_id),
+            name: p.display_name,
+            vehicleId: p.vehicle_id,
+            color: p.vehicle_color,
+            isPlayer: false,
+          })),
+        ];
+      });
     };
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.room?.participants) {
-          setRoomParticipants(msg.room.participants);
-          msg.room.participants.forEach((p: RoomParticipant) => {
-            if (p.user_id !== user?.id) {
-              const slot = physicsRef.current.racerSlots[String(p.user_id)];
-              if (slot) {
-                slot.speedKmh = Math.min(340, p.wpm * 2.4);
-                slot.zOffset = Math.max(-52, Math.min(18, -(p.progress - physicsRef.current.playerProgress) * 1.15));
-              }
+
+    const connect = () => {
+      if (!active) return;
+      const ws = new WebSocket(buildWsUrl(roomCode));
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        retries = 0;
+        // Only trigger start if host somehow entered RaceArena while room is still 'waiting'.
+        // Normal flow starts the countdown inside POST /api/rooms/{code}/start!
+        if (config.room?.host_id === user?.id && config.room?.status === 'waiting') {
+          ws.send(JSON.stringify({ type: 'start' }));
+        }
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.room?.passage_text && !passageRef.current) {
+            setPassage(msg.room.passage_text);
+            passageRef.current = msg.room.passage_text;
+          }
+          if (msg.room?.participants) {
+            syncRemoteParticipants(msg.room.participants);
+          }
+
+          if (msg.type === 'countdown') {
+            if (statusRef.current !== 'racing' && statusRef.current !== 'finished') {
+              serverTickAtRef.current = performance.now();
+              setStatus('countdown');
+              statusRef.current = 'countdown';
+              setCountdown(Math.max(1, Number(msg.count) || 1));
+              soundEngine.playCountdown(false);
             }
-          });
-        }
-        if (msg.type === 'countdown') {
-          setCountdown(msg.count);
-          soundEngine.playCountdown(false);
-        } else if (msg.type === 'race_start') {
-          setCountdown(null);
-          setStatus('racing');
-          physicsRef.current.isRacing = true;
-          startTimeRef.current = performance.now();
-          soundEngine.playCountdown(true);
-          inputRef.current?.focus();
-        }
-      } catch {}
-    };
-    return () => ws.close();
-  }, [isMultiplayer, config.room, user?.id]);
+          } else if (
+            msg.type === 'race_start' ||
+            (msg.room?.status === 'racing' &&
+              statusRef.current !== 'racing' &&
+              statusRef.current !== 'finished')
+          ) {
+            beginMultiplayerRace();
+          }
+        } catch {}
+      };
 
-  // Countdown sequence
+      ws.onclose = () => {
+        if (active && statusRef.current !== 'finished' && retries < 8) {
+          retries += 1;
+          reconnectTimer = window.setTimeout(connect, Math.min(2500, 600 * retries));
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      active = false;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, [isMultiplayer, roomCode, user?.id, beginMultiplayerRace]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Countdown sequence (solo/practice normal + multiplayer safety-net so no player can EVER freeze!)
   useEffect(() => {
-    if (status !== 'countdown' || isMultiplayer || countdown === null) return;
-    if (countdown > 0) {
-      soundEngine.playCountdown(false);
-      const t = setTimeout(() => setCountdown(countdown - 1), 700);
-      return () => clearTimeout(t);
-    } else {
+    if (status !== 'countdown' || countdown === null) return;
+    if (!isMultiplayer) {
+      if (countdown > 0) {
+        soundEngine.playCountdown(false);
+        const t = setTimeout(() => setCountdown(countdown - 1), 700);
+        return () => clearTimeout(t);
+      }
       soundEngine.playCountdown(true);
       setCountdown(null);
       setStatus('racing');
       physicsRef.current.isRacing = true;
       startTimeRef.current = performance.now();
       inputRef.current?.focus();
+      return;
     }
-  }, [status, countdown, isMultiplayer]);
+
+    // Multiplayer safety-net: server drives ticks normally (~900ms each).
+    // If a WS tick is delayed/dropped, advance locally after 1500ms so screen never freezes.
+    const t = setTimeout(() => {
+      if (statusRef.current !== 'countdown') return;
+      if (countdown > 1) {
+        setCountdown(countdown - 1);
+        soundEngine.playCountdown(false);
+      } else {
+        beginMultiplayerRace();
+      }
+    }, 1500);
+    return () => clearTimeout(t);
+  }, [status, countdown, isMultiplayer, beginMultiplayerRace]);
 
   // Finish handler
   const finishRace = useCallback(async (finalDuration: number) => {
@@ -452,7 +564,9 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
       position = Math.max(1, merged.findIndex((p) => p.user_id === user?.id) + 1);
       totalPlayers = merged.length;
       standings = merged;
-      wsRef.current?.send(JSON.stringify({ type: 'progress', progress: 100, wpm: computedWpm, accuracy: computedAcc, elapsed: safeDur, finished: true }));
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'progress', progress: 100, wpm: computedWpm, accuracy: computedAcc, elapsed: safeDur, finished: true }));
+      }
     } else if (config.mode === 'solo' && botsRef.current.length > 0) {
       const bots = botsRef.current;
       position = bots.filter((b) => b.progress > myProg).length + 1;
@@ -706,23 +820,25 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
     return () => cancelAnimationFrame(rafId);
   }, [status, selectedDuration, finishRace]);
 
-  // Multiplayer WS progress sync
+  // Multiplayer WS progress sync (reads live HUD via ref so interval is NEVER torn down on ticks!)
   useEffect(() => {
-    if (status !== 'racing' || !isMultiplayer || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    if (status !== 'racing' || !isMultiplayer || !roomCode) return;
     const t = setInterval(() => {
-      wsRef.current?.send(
+      if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+      const latest = hudRef.current;
+      wsRef.current.send(
         JSON.stringify({
           type: 'progress',
           progress: physicsRef.current.playerProgress,
-          wpm: hud.wpm,
-          accuracy: hud.accuracy,
-          elapsed: hud.elapsed,
+          wpm: latest.wpm,
+          accuracy: latest.accuracy,
+          elapsed: latest.elapsed,
           finished: typedTextRef.current.length >= passageRef.current.length && passageRef.current.length > 0,
         })
       );
     }, 250);
     return () => clearInterval(t);
-  }, [status, isMultiplayer, hud.wpm, hud.accuracy, hud.elapsed]);
+  }, [status, isMultiplayer, roomCode]);
 
   // Free-flow keyboard handler: wrong chars ADVANCE forward + Backspace/Ctrl+Backspace corrects!
   useEffect(() => {

@@ -141,7 +141,21 @@ async def room_websocket(
     try:
         room = db.query(GameRoom).filter(GameRoom.code == code).first()
         if room:
-            await ws_manager.broadcast(code, {"type": "room_update", "room": serialize_room(room, db)})
+            serialized = serialize_room(room, db)
+            await ws_manager.broadcast(code, {"type": "room_update", "room": serialized})
+            # Immediately sync late-connecting / screen-transitioning clients to live room phase!
+            if room.status == "countdown":
+                cd = ws_manager.get_active_countdown(code)
+                if cd:
+                    await ws_manager.send_personal(
+                        websocket,
+                        {"type": "countdown", "count": cd["count"], "race_start_in_ms": cd["race_start_in_ms"], "room": serialized},
+                    )
+                else:
+                    # Countdown state missing (e.g. server restart mid-countdown); re-drive it cleanly
+                    ws_manager.start_countdown(code)
+            elif room.status == "racing":
+                await ws_manager.send_personal(websocket, {"type": "race_start", "room": serialized})
     finally:
         db.close()
 
@@ -179,22 +193,19 @@ async def room_websocket(
                         await ws_manager.broadcast(code, {"type": "room_update", "room": serialize_room(room, db)})
 
                 elif mtype == "start" and room.host_id == user_id:
-                    room.status = "countdown"
-                    db.commit()
-                    for count in (3, 2, 1):
-                        await ws_manager.broadcast(code, {"type": "countdown", "count": count})
-                        await asyncio.sleep(0.95)
-                    room.status = "racing"
-                    room.started_at = datetime.now(timezone.utc)
-                    db.commit()
-                    db.refresh(room)
-                    await ws_manager.broadcast(code, {"type": "race_start", "room": serialize_room(room, db)})
-                    has_bots = any(
-                        (db.query(User).filter(User.id == p.user_id).first() or User()).is_bot
-                        for p in room.participants
-                    )
-                    if has_bots:
-                        ws_manager.start_bot_simulation(code)
+                    if room.status == "racing":
+                        await ws_manager.send_personal(websocket, {"type": "race_start", "room": serialize_room(room, db)})
+                    elif room.status == "waiting":
+                        ws_manager.start_countdown(code)
+                    else:
+                        cd = ws_manager.get_active_countdown(code)
+                        if cd:
+                            await ws_manager.send_personal(
+                                websocket,
+                                {"type": "countdown", "count": cd["count"], "race_start_in_ms": cd["race_start_in_ms"], "room": serialize_room(room, db)},
+                            )
+                        else:
+                            ws_manager.start_countdown(code)
 
                 elif mtype == "progress":
                     part = db.query(RoomParticipant).filter(

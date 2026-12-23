@@ -31,6 +31,28 @@ export const MultiplayerPage: React.FC<MultiplayerPageProps> = ({ onLaunchRace }
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const launchedRef = useRef(false);
+  const userRef = useRef(user);
+  userRef.current = user;
+
+  const launchFromRoom = (targetRoom: GameRoom, sessionId?: string) => {
+    if (launchedRef.current) return;
+    launchedRef.current = true;
+    const u = userRef.current;
+    onLaunchRace({
+      mode: targetRoom.mode,
+      mapId: targetRoom.map_id,
+      vehicleId: u?.profile.selected_vehicle_id || 'vx-gt',
+      vehicleColor: u?.profile.vehicle_color || '#38bdf8',
+      difficulty: targetRoom.difficulty,
+      contentMode: targetRoom.content_mode,
+      durationSeconds: targetRoom.duration_seconds,
+      wordLimit: targetRoom.word_limit,
+      room: targetRoom,
+      sessionId,
+      passageText: targetRoom.passage_text,
+    });
+  };
 
   const fetchActive = async () => {
     try {
@@ -47,30 +69,53 @@ export const MultiplayerPage: React.FC<MultiplayerPageProps> = ({ onLaunchRace }
   }, []);
 
   useEffect(() => {
-    if (!room) return;
-    const ws = new WebSocket(buildWsUrl(room.code));
-    wsRef.current = ws;
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.room) setRoom(msg.room);
-        if (msg.type === 'race_start' && msg.room) {
-          onLaunchRace({
-            mode: msg.room.mode,
-            mapId: msg.room.map_id,
-            vehicleId: user?.profile.selected_vehicle_id || 'vx-gt',
-            vehicleColor: user?.profile.vehicle_color || '#38bdf8',
-            difficulty: msg.room.difficulty,
-            contentMode: msg.room.content_mode,
-            durationSeconds: msg.room.duration_seconds,
-            wordLimit: msg.room.word_limit,
-            room: msg.room,
-            passageText: msg.room.passage_text,
-          });
+    if (!room) {
+      launchedRef.current = false;
+      return;
+    }
+    launchedRef.current = false;
+    let active = true;
+    let reconnectTimer: number | null = null;
+    const roomRefCurrent = { latest: room };
+
+    const connect = () => {
+      if (!active || launchedRef.current) return;
+      const ws = new WebSocket(buildWsUrl(room.code));
+      wsRef.current = ws;
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.room) {
+            roomRefCurrent.latest = msg.room;
+            setRoom(msg.room);
+          }
+          const latestRoom: GameRoom | undefined = msg.room || (msg.type === 'countdown' || msg.type === 'race_start' ? roomRefCurrent.latest : undefined);
+          // Launch RaceArena IMMEDIATELY on countdown OR race_start so joined players
+          // never sit frozen in the lobby waiting through the host's countdown!
+          if (
+            latestRoom &&
+            (msg.type === 'countdown' ||
+              msg.type === 'race_start' ||
+              latestRoom.status === 'countdown' ||
+              latestRoom.status === 'racing')
+          ) {
+            launchFromRoom(latestRoom);
+          }
+        } catch {}
+      };
+      ws.onclose = () => {
+        if (active && !launchedRef.current) {
+          reconnectTimer = window.setTimeout(connect, 1000);
         }
-      } catch {}
+      };
     };
-    return () => ws.close();
+
+    connect();
+    return () => {
+      active = false;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
   }, [room?.code]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleQuickMatch = async () => {
@@ -144,32 +189,24 @@ export const MultiplayerPage: React.FC<MultiplayerPageProps> = ({ onLaunchRace }
   };
 
   const handleToggleReady = () => {
-    if (!room || !wsRef.current) return;
+    if (!room || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     const me = room.participants.find((p) => p.user_id === user?.id);
     wsRef.current.send(JSON.stringify({ type: 'ready', is_ready: !me?.is_ready }));
   };
 
   const handleHostStart = async () => {
-    if (!room) return;
+    if (!room || busy) return;
+    setError('');
+    setBusy(true);
     try {
       const res = await apiFetch<{ room: GameRoom; session_id: string }>(`/rooms/${room.code}/start`, {
         method: 'POST',
       });
-      onLaunchRace({
-        mode: 'private',
-        mapId: res.room.map_id,
-        vehicleId: user?.profile.selected_vehicle_id || 'vx-gt',
-        vehicleColor: user?.profile.vehicle_color || '#38bdf8',
-        difficulty: res.room.difficulty,
-        contentMode: res.room.content_mode,
-        durationSeconds: res.room.duration_seconds,
-        wordLimit: res.room.word_limit,
-        room: res.room,
-        sessionId: res.session_id,
-        passageText: res.room.passage_text,
-      });
+      launchFromRoom(res.room, res.session_id);
     } catch (err: any) {
       setError(err.message);
+    } finally {
+      setBusy(false);
     }
   };
 

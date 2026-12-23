@@ -200,18 +200,33 @@ def toggle_ready(
 
 
 @router.post("/rooms/{code}/start")
-def start_room_race(
+async def start_room_race(
     code: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from app.ws.manager import ws_manager
+
     room = db.query(GameRoom).filter(GameRoom.code == code.strip().upper()).first()
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
     if room.host_id != current_user.id:
         raise HTTPException(status_code=403, detail="Only the room host can start the race")
-    room.status = "racing"
-    room.started_at = datetime.now(timezone.utc)
+
+    # If race is already starting or running, return current state idempotently
+    if room.status in ("countdown", "racing"):
+        existing_sess = (
+            db.query(RaceSession)
+            .filter(RaceSession.room_code == room.code)
+            .order_by(desc(RaceSession.id))
+            .first()
+        )
+        return {
+            "room": serialize_room(room, db),
+            "session_id": existing_sess.id if existing_sess else "",
+        }
+
+    room.status = "countdown"
     sess = RaceSession(
         id=str(uuid.uuid4()),
         mode=room.mode,
@@ -227,7 +242,12 @@ def start_room_race(
     db.add(sess)
     db.commit()
     db.refresh(room)
-    return {"room": serialize_room(room, db), "session_id": sess.id}
+    serialized = serialize_room(room, db)
+    await state_store.set_room_state(room.code, {"status": room.status, "map_id": room.map_id})
+
+    # Immediately broadcast countdown tick 3 to lobby peers and kick off synchronized server countdown
+    ws_manager.start_countdown(room.code)
+    return {"room": serialized, "session_id": sess.id}
 
 
 @router.post(

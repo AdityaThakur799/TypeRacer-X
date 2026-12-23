@@ -63,7 +63,7 @@ const Shell: React.FC = () => {
   if (activeRace) {
     return (
       <RaceArena
-        key={`${activeRace.mode}-${activeRace.contentMode}-${(activeRace.weakKeys || []).join('')}`}
+        key={`${activeRace.mode}-${activeRace.room?.code || ''}-${activeRace.contentMode}-${(activeRace.weakKeys || []).join('')}`}
         config={activeRace}
         onStartWeakKeys={(baseline) => {
           setActiveRace({
