@@ -18,10 +18,257 @@ logger = logging.getLogger(__name__)
 class ConnectionManager:
     def __init__(self) -> None:
         self.rooms: Dict[str, Dict[int, WebSocket]] = {}
+        self.live_rooms: Dict[str, dict] = {}
         self.bot_tasks: Dict[str, asyncio.Task] = {}
         self.countdown_tasks: Dict[str, asyncio.Task] = {}
         self.countdown_state: Dict[str, dict] = {}
         self.finalize_tasks: Dict[str, asyncio.Task] = {}
+
+    def cache_live_room(self, serialized: dict) -> dict:
+        """Caches an authoritative room snapshot in RAM so live typing ticks
+        perform ZERO blocking PostgreSQL round-trips!"""
+        code = serialized["code"].upper()
+        from types import SimpleNamespace
+        parts: Dict[int, SimpleNamespace] = {}
+        for p in serialized.get("participants", []):
+            uid = int(p["user_id"])
+            parts[uid] = SimpleNamespace(
+                user_id=uid,
+                username=p.get("username", ""),
+                display_name=p.get("display_name", ""),
+                avatar=p.get("avatar", "apex"),
+                avatar_color=p.get("avatar_color", "#38bdf8"),
+                level=int(p.get("level", 1)),
+                is_bot=bool(p.get("is_bot", False)),
+                is_ready=bool(p.get("is_ready", False)),
+                is_host=bool(p.get("is_host", False)),
+                vehicle_id=p.get("vehicle_id", "vx-gt"),
+                vehicle_color=p.get("vehicle_color", "#38bdf8"),
+                progress=float(p.get("progress", 0.0)),
+                correct_chars=int(p.get("correct_chars", 0)),
+                incorrect_chars=int(p.get("incorrect_chars", 0)),
+                wpm=float(p.get("wpm", 0.0)),
+                accuracy=float(p.get("accuracy", 100.0)),
+                position=int(p.get("position", 1)),
+                finished=bool(p.get("finished", False)),
+                rank_locked=bool(p.get("rank_locked", False)),
+                disconnected=bool(p.get("disconnected", False)),
+                finish_time_seconds=p.get("finish_time_seconds"),
+            )
+        started_raw = serialized.get("started_at")
+        finished_raw = serialized.get("finished_at")
+        started_at = datetime.fromisoformat(started_raw) if isinstance(started_raw, str) else started_raw
+        finished_at = datetime.fromisoformat(finished_raw) if isinstance(finished_raw, str) else finished_raw
+        live = {
+            "id": serialized.get("id"),
+            "code": code,
+            "host_id": serialized.get("host_id"),
+            "mode": serialized.get("mode", "private"),
+            "map_id": serialized.get("map_id", "neon-cyber-city"),
+            "status": serialized.get("status", "waiting"),
+            "max_players": int(serialized.get("max_players", 8)),
+            "difficulty": serialized.get("difficulty", "medium"),
+            "content_mode": serialized.get("content_mode", "sentences"),
+            "duration_seconds": int(serialized.get("duration_seconds", 60)),
+            "word_limit": int(serialized.get("word_limit", 0)),
+            "passage_text": serialized.get("passage_text", ""),
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "created_at": serialized.get("created_at"),
+            "participants": parts,
+        }
+        self.live_rooms[code] = live
+        return live
+
+    def drop_live_room(self, room_code: str) -> None:
+        self.live_rooms.pop(room_code.upper(), None)
+
+    def ensure_live_room(self, room_code: str) -> Optional[dict]:
+        code = room_code.upper()
+        live = self.live_rooms.get(code)
+        if live is not None:
+            return live
+        db = SessionLocal()
+        try:
+            room = db.query(GameRoom).filter(GameRoom.code == code).first()
+            if not room:
+                return None
+            return self.cache_live_room(serialize_room(room, db))
+        finally:
+            db.close()
+
+    def serialize_live_room(self, room_code: str) -> Optional[dict]:
+        live = self.live_rooms.get(room_code.upper())
+        if live is None:
+            return None
+        ordered = sorted(
+            live["participants"].values(),
+            key=lambda p: (int(p.position), int(p.user_id)),
+        )
+        participants = [
+            {
+                "user_id": p.user_id,
+                "username": p.username,
+                "display_name": p.display_name,
+                "avatar": p.avatar,
+                "avatar_color": p.avatar_color,
+                "level": p.level,
+                "is_bot": p.is_bot,
+                "is_ready": p.is_ready,
+                "is_host": p.is_host,
+                "vehicle_id": p.vehicle_id,
+                "vehicle_color": p.vehicle_color,
+                "progress": round(p.progress, 1),
+                "correct_chars": int(p.correct_chars),
+                "incorrect_chars": int(p.incorrect_chars),
+                "wpm": round(p.wpm, 1),
+                "accuracy": round(p.accuracy, 1),
+                "position": int(p.position),
+                "finished": bool(p.finished),
+                "rank_locked": bool(p.rank_locked),
+                "disconnected": bool(p.disconnected),
+                "left": bool(p.disconnected),
+                "finish_time_seconds": p.finish_time_seconds,
+            }
+            for p in ordered
+        ]
+        return {
+            "id": live["id"],
+            "code": live["code"],
+            "host_id": live["host_id"],
+            "mode": live["mode"],
+            "map_id": live["map_id"],
+            "status": live["status"],
+            "max_players": live["max_players"],
+            "difficulty": live["difficulty"],
+            "content_mode": live["content_mode"],
+            "duration_seconds": live["duration_seconds"],
+            "word_limit": live["word_limit"],
+            "passage_text": live["passage_text"],
+            "started_at": live["started_at"].isoformat() if live["started_at"] else None,
+            "finished_at": live["finished_at"].isoformat() if live["finished_at"] else None,
+            "participants": participants,
+            "created_at": live["created_at"],
+        }
+
+    def _persist_live_sync(self, room_code: str) -> None:
+        """Writes the in-memory room snapshot to PostgreSQL once (finish/disconnect/final)."""
+        code = room_code.upper()
+        live = self.live_rooms.get(code)
+        if not live:
+            return
+        db = SessionLocal()
+        try:
+            room = db.query(GameRoom).filter(GameRoom.code == code).first()
+            if not room:
+                return
+            room.status = live["status"]
+            room.started_at = live["started_at"]
+            room.finished_at = live["finished_at"]
+            part_rows = {p.user_id: p for p in room.participants}
+            for uid, lp in live["participants"].items():
+                row = part_rows.get(uid)
+                if not row:
+                    continue
+                row.progress = float(lp.progress)
+                row.correct_chars = int(lp.correct_chars)
+                row.incorrect_chars = int(lp.incorrect_chars)
+                row.wpm = float(lp.wpm)
+                row.accuracy = float(lp.accuracy)
+                row.position = int(lp.position)
+                row.finished = bool(lp.finished)
+                row.rank_locked = bool(lp.rank_locked)
+                row.disconnected = bool(lp.disconnected)
+                row.finish_time_seconds = lp.finish_time_seconds
+            db.commit()
+        except Exception as exc:
+            logger.exception("Failed persisting live room %s: %s", code, exc)
+        finally:
+            db.close()
+
+    async def persist_live_room(self, room_code: str) -> None:
+        await asyncio.to_thread(self._persist_live_sync, room_code)
+
+    async def apply_progress_live(self, room_code: str, user_id: int, msg: dict):
+        """Processes a typing progress/final update purely in RAM (< 1ms, ZERO DB during typing!).
+        Returns (ok, error_message, serialized_room_or_None).
+        """
+        from app.services.ranking import validate_progress_payload
+
+        code = room_code.upper()
+        live = self.live_rooms.get(code)
+        if live is None:
+            live = await asyncio.to_thread(self.ensure_live_room, code)
+        if live is None:
+            return False, "Room not found", None
+
+        if live["status"] == "finished":
+            is_late_final = bool(msg.get("final", False) or msg.get("finished", False))
+            if not is_late_final or not live["finished_at"] or compute_server_elapsed(live["finished_at"]) > 8.0:
+                return True, None, self.serialize_live_room(code)
+        elif live["status"] != "racing":
+            return True, None, None
+
+        part = live["participants"].get(user_id)
+        if not part:
+            return False, "Not a participant in this room", None
+        if part.finished and part.rank_locked:
+            return True, None, self.serialize_live_room(code)
+
+        server_elapsed = compute_server_elapsed(live["started_at"])
+        ok, err_msg, stats = validate_progress_payload(
+            msg,
+            passage_len=len(live["passage_text"]),
+            server_elapsed=server_elapsed,
+            max_duration_seconds=live["duration_seconds"],
+        )
+        if not ok or stats is None:
+            return False, err_msg or "Invalid progress update", None
+
+        part.disconnected = False
+        part.correct_chars = stats["correct_chars"]
+        part.incorrect_chars = stats["incorrect_chars"]
+        part.progress = stats["progress"]
+        part.wpm = stats["wpm"]
+        part.accuracy = stats["accuracy"]
+
+        should_persist = False
+        should_schedule_finalize = False
+        finalize_timeout = 8.0
+        if stats["finished"]:
+            part.finished = True
+            part.finish_time_seconds = stats["server_elapsed"]
+            part.rank_locked = True
+            should_persist = True
+            should_schedule_finalize = True
+            finalize_timeout = 4.0 if stats.get("is_timer_end") else 8.0
+
+        recalculate_ranks(live["participants"].values())
+
+        was_finished = live["status"] == "finished"
+        all_done = all(p.finished or p.disconnected for p in live["participants"].values())
+        if all_done and not was_finished:
+            live["status"] = "finished"
+            live["finished_at"] = datetime.now(timezone.utc)
+            self.cancel_finalize(code)
+            should_persist = True
+
+        serialized = self.serialize_live_room(code)
+        if live["status"] == "finished":
+            await self.broadcast(code, {"type": "race_finished", "room": serialized})
+        else:
+            await self.broadcast(code, {"type": "room_update", "room": serialized})
+            if should_schedule_finalize or server_elapsed >= float(live["duration_seconds"]):
+                self.schedule_finalize(
+                    code,
+                    timeout_seconds=4.0 if server_elapsed >= float(live["duration_seconds"]) else finalize_timeout,
+                )
+
+        if should_persist:
+            # Flush off the event loop so WS broadcasting stays instant
+            asyncio.create_task(self.persist_live_room(code))
+
+        return True, None, serialized
 
     async def connect(self, room_code: str, user_id: int, ws: WebSocket) -> None:
         await ws.accept()
@@ -52,32 +299,26 @@ class ConnectionManager:
         if replaced:
             return
 
-        # Mark unfinished player as disconnected ("Left") during an active race and re-rank!
-        db = SessionLocal()
-        try:
-            room = db.query(GameRoom).filter(GameRoom.code == code).first()
-            if not room or room.status != "racing":
-                return
-            part = (
-                db.query(RoomParticipant)
-                .filter(RoomParticipant.room_id == room.id, RoomParticipant.user_id == user_id)
-                .first()
-            )
-            if not part or part.finished:
-                return
-            part.disconnected = True
-            recalculate_ranks(room.participants)
+        # Mark unfinished player as disconnected ("Left") during an active race and re-rank in RAM!
+        live = self.live_rooms.get(code)
+        if live is None:
+            live = await asyncio.to_thread(self.ensure_live_room, code)
+        if not live or live["status"] != "racing":
+            return
+        part = live["participants"].get(user_id)
+        if not part or part.finished:
+            return
+        part.disconnected = True
+        recalculate_ranks(live["participants"].values())
 
-            all_done = all(p.finished or p.disconnected for p in room.participants)
-            if all_done:
-                self.cancel_finalize(code)
-                room.status = "finished"
-                room.finished_at = datetime.now(timezone.utc)
-            db.commit()
-            db.refresh(room)
-            serialized = serialize_room(room, db)
-        finally:
-            db.close()
+        all_done = all(p.finished or p.disconnected for p in live["participants"].values())
+        if all_done:
+            self.cancel_finalize(code)
+            live["status"] = "finished"
+            live["finished_at"] = datetime.now(timezone.utc)
+
+        serialized = self.serialize_live_room(code)
+        asyncio.create_task(self.persist_live_room(code))
 
         await self.broadcast(code, {"type": "room_update", "room": serialized})
         if serialized["status"] == "finished":
@@ -119,22 +360,16 @@ class ConnectionManager:
     async def finalize_room(self, room_code: str) -> None:
         code = room_code.upper()
         self.cancel_finalize(code)
-        serialized = None
-        db = SessionLocal()
-        try:
-            room = db.query(GameRoom).filter(GameRoom.code == code).first()
-            if not room or room.status == "finished":
-                return
-            recalculate_ranks(room.participants)
-            # Only lock players who actually submitted their final stats; players who timed out
-            # before their browser sent final stats can still deliver them within the 8s grace window.
-            room.status = "finished"
-            room.finished_at = datetime.now(timezone.utc)
-            db.commit()
-            db.refresh(room)
-            serialized = serialize_room(room, db)
-        finally:
-            db.close()
+        live = self.live_rooms.get(code)
+        if live is None:
+            live = await asyncio.to_thread(self.ensure_live_room, code)
+        if not live or live["status"] == "finished":
+            return
+        recalculate_ranks(live["participants"].values())
+        live["status"] = "finished"
+        live["finished_at"] = datetime.now(timezone.utc)
+        serialized = self.serialize_live_room(code)
+        asyncio.create_task(self.persist_live_room(code))
 
         if serialized is not None:
             await self.broadcast(code, {"type": "race_finished", "room": serialized})
@@ -234,6 +469,8 @@ class ConnectionManager:
             finally:
                 db.close()
 
+            # Cache authoritative racing snapshot in RAM before broadcasting race_start
+            self.cache_live_room(serialized)
             await self.broadcast(room_code, {"type": "race_start", "room": serialized})
             if has_bots:
                 self.start_bot_simulation(room_code)

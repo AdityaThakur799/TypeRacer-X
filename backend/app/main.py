@@ -155,41 +155,53 @@ async def room_websocket(
     code = room_code.strip().upper()[:10]
     await ws_manager.connect(code, user_id, websocket)
 
-    db = SessionLocal()
-    try:
-        room = db.query(GameRoom).filter(GameRoom.code == code).first()
-        if room:
-            # If this player previously disconnected mid-race, restore them while keeping progress!
-            part = (
-                db.query(RoomParticipant)
-                .filter(RoomParticipant.room_id == room.id, RoomParticipant.user_id == user_id)
-                .first()
-            )
-            if part and part.disconnected:
-                part.disconnected = False
-                recalculate_ranks(room.participants)
-                db.commit()
-                db.refresh(room)
+    # Prefer fast in-memory room snapshot when racing/finished; refresh from DB otherwise
+    serialized = None
+    live = ws_manager.live_rooms.get(code)
+    if live and live["status"] in ("racing", "finished"):
+        part = live["participants"].get(user_id)
+        if part and part.disconnected:
+            part.disconnected = False
+            recalculate_ranks(live["participants"].values())
+            asyncio.create_task(ws_manager.persist_live_room(code))
+        serialized = ws_manager.serialize_live_room(code)
+    else:
+        db = SessionLocal()
+        try:
+            room = db.query(GameRoom).filter(GameRoom.code == code).first()
+            if room:
+                part = (
+                    db.query(RoomParticipant)
+                    .filter(RoomParticipant.room_id == room.id, RoomParticipant.user_id == user_id)
+                    .first()
+                )
+                if part and part.disconnected:
+                    part.disconnected = False
+                    recalculate_ranks(room.participants)
+                    db.commit()
+                    db.refresh(room)
+                serialized = serialize_room(room, db)
+                if room.status in ("racing", "finished"):
+                    ws_manager.cache_live_room(serialized)
+        finally:
+            db.close()
 
-            serialized = serialize_room(room, db)
-            await ws_manager.broadcast(code, {"type": "room_update", "room": serialized})
-            # Immediately sync late-connecting / screen-transitioning clients to live room phase!
-            if room.status == "countdown":
-                cd = ws_manager.get_active_countdown(code)
-                if cd:
-                    await ws_manager.send_personal(
-                        websocket,
-                        {"type": "countdown", "count": cd["count"], "race_start_in_ms": cd["race_start_in_ms"], "room": serialized},
-                    )
-                else:
-                    # Countdown state missing (e.g. server restart mid-countdown); re-drive it cleanly
-                    ws_manager.start_countdown(code)
-            elif room.status == "racing":
-                await ws_manager.send_personal(websocket, {"type": "race_start", "room": serialized})
-            elif room.status == "finished":
-                await ws_manager.send_personal(websocket, {"type": "race_finished", "room": serialized})
-    finally:
-        db.close()
+    if serialized:
+        await ws_manager.broadcast(code, {"type": "room_update", "room": serialized})
+        status_now = serialized["status"]
+        if status_now == "countdown":
+            cd = ws_manager.get_active_countdown(code)
+            if cd:
+                await ws_manager.send_personal(
+                    websocket,
+                    {"type": "countdown", "count": cd["count"], "race_start_in_ms": cd["race_start_in_ms"], "room": serialized},
+                )
+            else:
+                ws_manager.start_countdown(code)
+        elif status_now == "racing":
+            await ws_manager.send_personal(websocket, {"type": "race_start", "room": serialized})
+        elif status_now == "finished":
+            await ws_manager.send_personal(websocket, {"type": "race_finished", "room": serialized})
 
     try:
         while True:
@@ -206,6 +218,18 @@ async def room_websocket(
                 continue
 
             mtype = msg.get("type")
+
+            # Fast zero-DB path for live typing progress & ping!
+            if mtype == "progress":
+                ok, err_msg, _ = await ws_manager.apply_progress_live(code, user_id, msg)
+                if not ok and err_msg:
+                    await ws_manager.send_personal(websocket, {"type": "error", "message": err_msg})
+                continue
+
+            if mtype == "ping":
+                await state_store.set_online(user_id)
+                await websocket.send_text(json.dumps({"type": "pong"}))
+                continue
 
             db = SessionLocal()
             try:
@@ -238,80 +262,6 @@ async def room_websocket(
                             )
                         else:
                             ws_manager.start_countdown(code)
-
-                elif mtype == "progress":
-                    if room.status == "finished":
-                        # Allow late first-time final submission within 8s after race_finished
-                        # (e.g. backgrounded browser tab finishing slightly after timeout).
-                        is_late_final = bool(msg.get("final", False) or msg.get("finished", False))
-                        if not is_late_final or not room.finished_at or compute_server_elapsed(room.finished_at) > 8.0:
-                            continue
-                    elif room.status != "racing":
-                        continue
-                    part = db.query(RoomParticipant).filter(
-                        RoomParticipant.room_id == room.id, RoomParticipant.user_id == user_id
-                    ).first()
-                    if not part:
-                        continue
-                    # Already submitted final stats for this race
-                    if part.finished and part.rank_locked:
-                        continue
-
-                    server_elapsed = compute_server_elapsed(room.started_at)
-                    ok, err_msg, stats = validate_progress_payload(
-                        msg,
-                        passage_len=len(room.passage_text),
-                        server_elapsed=server_elapsed,
-                        max_duration_seconds=room.duration_seconds,
-                    )
-                    if not ok or stats is None:
-                        await ws_manager.send_personal(
-                            websocket,
-                            {"type": "error", "message": err_msg or "Invalid progress update"},
-                        )
-                        continue
-
-                    part.disconnected = False
-                    part.correct_chars = stats["correct_chars"]
-                    part.incorrect_chars = stats["incorrect_chars"]
-                    part.progress = stats["progress"]
-                    part.wpm = stats["wpm"]
-                    part.accuracy = stats["accuracy"]
-
-                    should_schedule_finalize = False
-                    finalize_timeout = 8.0
-                    if stats["finished"]:
-                        part.finished = True
-                        part.finish_time_seconds = stats["server_elapsed"]
-                        part.rank_locked = True
-                        should_schedule_finalize = True
-                        finalize_timeout = 4.0 if stats.get("is_timer_end") else 8.0
-
-                    recalculate_ranks(room.participants)
-
-                    was_finished = room.status == "finished"
-                    all_done = all(p.finished or p.disconnected for p in room.participants)
-                    if all_done and not was_finished:
-                        room.status = "finished"
-                        room.finished_at = datetime.now(timezone.utc)
-                        ws_manager.cancel_finalize(code)
-
-                    db.commit()
-                    db.refresh(room)
-                    serialized = serialize_room(room, db)
-                    if room.status == "finished":
-                        await ws_manager.broadcast(code, {"type": "race_finished", "room": serialized})
-                    else:
-                        await ws_manager.broadcast(code, {"type": "room_update", "room": serialized})
-                        if should_schedule_finalize or server_elapsed >= float(room.duration_seconds):
-                            ws_manager.schedule_finalize(
-                                code,
-                                timeout_seconds=4.0 if server_elapsed >= float(room.duration_seconds) else finalize_timeout,
-                            )
-
-                elif mtype == "ping":
-                    await state_store.set_online(user_id)
-                    await websocket.send_text(json.dumps({"type": "pong"}))
             finally:
                 db.close()
 

@@ -186,7 +186,13 @@ def list_active_rooms(db: Session = Depends(get_db)):
 
 @router.get("/rooms/code/{code}")
 def get_room_by_code(code: str, db: Session = Depends(get_db)):
-    room = db.query(GameRoom).filter(GameRoom.code == code.strip().upper()).first()
+    from app.ws.manager import ws_manager
+
+    clean = code.strip().upper()
+    live_snap = ws_manager.serialize_live_room(clean)
+    if live_snap is not None:
+        return {"room": live_snap}
+    room = db.query(GameRoom).filter(GameRoom.code == clean).first()
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
     return {"room": serialize_room(room, db)}
@@ -296,9 +302,10 @@ async def rematch_room(
             "session_id": existing_sess.id if existing_sess else "",
         }
 
-    # Cancel any leftover bot or finalize task from the previous race
+    # Cancel any leftover bot, finalize task, or live RAM cache from the previous race
     ws_manager.cancel_bot_simulation(room.code)
     ws_manager.cancel_finalize(room.code)
+    ws_manager.drop_live_room(room.code)
 
     # Fresh passage & clean race clock
     room.passage_text = generate_passage(
@@ -357,87 +364,31 @@ async def submit_room_final_stats(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """HTTP fallback + late-submission grace endpoint for final multiplayer stats.
-
-    Guarantees a player's score is never lost if their WebSocket briefly disconnects
-    or their browser tab throttles right as the race ends. Accepts first-time final
-    stats while racing OR within 8s after room.finished_at, re-ranks deterministically,
-    and broadcasts the authoritative `race_finished` table to everyone.
+    """Guaranteed HTTP final-stats submission backed by in-memory live room cache
+    and flushed cleanly to PostgreSQL. Accepts first-time final stats while racing
+    OR within 8s after room.finished_at, re-ranks deterministically, and broadcasts
+    the authoritative `race_finished` table to everyone.
     """
     from app.ws.manager import ws_manager
 
-    room = db.query(GameRoom).filter(GameRoom.code == code.strip().upper()).first()
-    if not room:
-        raise HTTPException(status_code=404, detail="Room not found")
-
-    part = (
-        db.query(RoomParticipant)
-        .filter(RoomParticipant.room_id == room.id, RoomParticipant.user_id == current_user.id)
-        .first()
-    )
-    if not part:
-        raise HTTPException(status_code=403, detail="Not a participant in this room")
-
-    if part.finished and part.rank_locked:
-        return {"room": serialize_room(room, db), "accepted": False}
-
-    if room.status == "finished":
-        if not room.finished_at:
-            return {"room": serialize_room(room, db), "accepted": False}
-        since_finish = compute_server_elapsed(room.finished_at)
-        if since_finish > 8.0:
-            return {"room": serialize_room(room, db), "accepted": False}
-    elif room.status != "racing":
-        raise HTTPException(status_code=400, detail="Race has not started")
-
+    clean = code.strip().upper()
     msg = dict(payload or {})
     msg["final"] = True
     msg["finished"] = True
     if not msg.get("reason"):
         msg["reason"] = "timer"
 
-    server_elapsed = compute_server_elapsed(room.started_at)
-    ok, err_msg, stats = validate_progress_payload(
-        msg,
-        passage_len=len(room.passage_text),
-        server_elapsed=server_elapsed,
-        max_duration_seconds=room.duration_seconds,
-    )
-    if not ok or stats is None:
+    ok, err_msg, serialized = await ws_manager.apply_progress_live(clean, current_user.id, msg)
+    if not ok:
+        if err_msg == "Room not found":
+            raise HTTPException(status_code=404, detail=err_msg)
+        if err_msg == "Not a participant in this room":
+            raise HTTPException(status_code=403, detail=err_msg)
         raise HTTPException(status_code=400, detail=err_msg or "Invalid final stats")
+    if serialized is None:
+        raise HTTPException(status_code=400, detail="Race has not started")
 
-    part.disconnected = False
-    part.correct_chars = stats["correct_chars"]
-    part.incorrect_chars = stats["incorrect_chars"]
-    part.progress = stats["progress"]
-    part.wpm = stats["wpm"]
-    part.accuracy = stats["accuracy"]
-    part.finished = True
-    part.finish_time_seconds = stats["server_elapsed"]
-    part.rank_locked = True
-
-    recalculate_ranks(room.participants)
-    all_done = all(p.finished or p.disconnected for p in room.participants)
-    became_finished = False
-    if all_done and room.status != "finished":
-        room.status = "finished"
-        room.finished_at = datetime.now(timezone.utc)
-        ws_manager.cancel_finalize(room.code)
-        became_finished = True
-
-    db.commit()
-    db.refresh(room)
-    serialized = serialize_room(room, db)
-
-    if became_finished or room.status == "finished":
-        await ws_manager.broadcast(room.code, {"type": "race_finished", "room": serialized})
-    else:
-        await ws_manager.broadcast(room.code, {"type": "room_update", "room": serialized})
-        ws_manager.schedule_finalize(
-            room.code,
-            timeout_seconds=4.0 if stats.get("is_timer_end") else 8.0,
-        )
-
+    await ws_manager.persist_live_room(clean)
     return {"room": serialized, "accepted": True}
 
 

@@ -657,11 +657,12 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
       if (typed[i] === text[i]) finalCorrect++;
       else finalIncorrect++;
     }
+    const accDenom = Math.max(finalCorrect + totalMistakesRef.current, 1);
     const totalAttempts = Math.max(totalHitsRef.current + totalMistakesRef.current, finalCorrect + finalIncorrect, 1);
     const safeDur = Math.max(1.0, finalDuration);
     const computedWpm = Math.round((finalCorrect / 5 / (safeDur / 60)) * 10) / 10;
     const computedRaw = Math.round((totalAttempts / 5 / (safeDur / 60)) * 10) / 10;
-    const computedAcc = Math.round((Math.max(finalCorrect, 0) / totalAttempts) * 1000) / 10;
+    const computedAcc = Math.round((Math.max(finalCorrect, 0) / accDenom) * 1000) / 10;
     const myProg = text.length > 0 ? Math.min(100, (typed.length / text.length) * 100) : 0;
 
     let position = 1;
@@ -685,8 +686,9 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
       if (wsOpen) {
         wsRef.current?.send(JSON.stringify({ type: 'progress', ...finalPayload }));
       }
-      // Always confirm via HTTP fallback if WS isn't open or room may be finalizing
-      if (roomCode && (!wsOpen || lastRaceFinishedRef.current !== null)) {
+      // ALWAYS confirm final stats over HTTP /rooms/{code}/final as well (idempotent on server)
+      // so the final dashboard table can NEVER show stale/0 stats even if a WS frame drops!
+      if (roomCode) {
         apiFetch<{ room?: { participants: RoomParticipant[]; status: string } }>(`/rooms/${roomCode}/final`, {
           method: 'POST',
           body: JSON.stringify(finalPayload),
@@ -695,9 +697,9 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
             if (res.room?.participants) {
               const parts = res.room.participants;
               setRoomParticipants(parts);
+              const me = parts.find((p) => p.user_id === user?.id);
               if (res.room.status === 'finished') {
                 lastRaceFinishedRef.current = parts;
-                const me = parts.find((p) => p.user_id === user?.id);
                 setAwaitingFinalResults(false);
                 setSummary((prev) => {
                   const base = prev || pendingSummaryRef.current;
@@ -990,9 +992,13 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
         for (let i = 0; i < typed.length; i++) {
           if (typed[i] === text[i]) ok++;
         }
-        const mins = Math.max(elapsedSec / 60, 0.016);
-        const liveWpmVal = elapsedSec > 0.3 ? Math.round(ok / 5 / mins) : 0;
-        const totalTries = Math.max(totalHitsRef.current + totalMistakesRef.current, 1);
+        // Match exact server formula: (correct_chars / 5) / minutes, accuracy = correct / (correct + mistakes)
+        const wpmElapsed = Math.max(elapsedSec, 1.0);
+        const mins = wpmElapsed / 60;
+        const liveWpmVal = elapsedSec > 0.25 ? Math.round((ok / 5 / mins) * 10) / 10 : 0;
+        const liveTotal = ok + totalMistakesRef.current;
+        const liveAccVal = liveTotal > 0 ? Math.round((ok / liveTotal) * 1000) / 10 : 100;
+        const totalTries = Math.max(totalHitsRef.current + totalMistakesRef.current, liveTotal, 1);
 
         // Single looping engine smoothly follows WPM and settles to idle when typing pauses!
         const isTypingIdle = idleSec > 1.1;
@@ -1017,8 +1023,8 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
           streak: streakRef.current,
           elapsed: elapsedSec,
           wpm: liveWpmVal,
-          rawWpm: elapsedSec > 0.3 ? Math.round(totalTries / 5 / mins) : 0,
-          accuracy: Math.round((Math.max(ok, 0) / totalTries) * 1000) / 10,
+          rawWpm: elapsedSec > 0.25 ? Math.round((totalTries / 5 / mins) * 10) / 10 : 0,
+          accuracy: liveAccVal,
           errors: totalMistakesRef.current,
           botSnapshots: bots.map((b) => ({
             id: b.id,
@@ -1042,7 +1048,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
     return () => cancelAnimationFrame(rafId);
   }, [status, selectedDuration, finishRace]);
 
-  // Multiplayer WS progress sync (sends raw char counts; server computes WPM, accuracy, time & rank!)
+  // Multiplayer WS progress sync (single clean 300ms stream; server processes in < 1ms RAM!)
   useEffect(() => {
     if (status !== 'racing' || !isMultiplayer || !roomCode) return;
     const t = setInterval(() => {
@@ -1062,7 +1068,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
           finished: typed.length >= text.length && text.length > 0,
         })
       );
-    }, 250);
+    }, 300);
     return () => clearInterval(t);
   }, [status, isMultiplayer, roomCode]);
 
@@ -1162,29 +1168,6 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
       if (next.length >= text.length) {
         const finalDur = startTimeRef.current ? (performance.now() - startTimeRef.current) / 1000 : 1;
         finishRace(finalDur);
-        return;
-      }
-
-      // Immediately push throttled progress on keystrokes too (not only setInterval)
-      // so background-tab throttling never freezes a player at 0 WPM for other racers.
-      if (isMultiplayer && wsRef.current?.readyState === WebSocket.OPEN) {
-        const nowTs = performance.now();
-        if (nowTs - lastKeystrokePushRef.current >= 220) {
-          lastKeystrokePushRef.current = nowTs;
-          let okCount = 0;
-          for (let i = 0; i < next.length; i++) {
-            if (next[i] === text[i]) okCount++;
-          }
-          wsRef.current.send(
-            JSON.stringify({
-              type: 'progress',
-              correct_chars: okCount,
-              incorrect_chars: totalMistakesRef.current,
-              typed_chars: next.length,
-              finished: false,
-            })
-          );
-        }
       }
     };
 
@@ -1204,7 +1187,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
             name: r.display_name,
             color: r.vehicle_color,
             progress: isPlayer ? progress : r.progress,
-            wpm: isPlayer ? hud.wpm : Math.round(r.wpm),
+            wpm: isPlayer ? hud.wpm : Math.round(r.wpm * 10) / 10,
             position: r.position,
             left: Boolean(r.disconnected || r.left),
             isPlayer,
