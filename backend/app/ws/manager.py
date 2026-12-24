@@ -10,6 +10,7 @@ from app.database import SessionLocal
 from app.models import GameRoom, RoomParticipant, User
 from app.redis_store import state_store
 from app.routers.rooms import serialize_room
+from app.services.ranking import compute_accuracy, compute_server_elapsed, compute_wpm, recalculate_ranks
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +28,17 @@ class ConnectionManager:
         self.rooms.setdefault(code, {})[user_id] = ws
         await state_store.set_online(user_id)
 
-    async def disconnect(self, room_code: str, user_id: int) -> None:
+    async def disconnect(self, room_code: str, user_id: int, ws: Optional[WebSocket] = None) -> None:
         code = room_code.upper()
+        # Only remove if this exact socket is still the active one (prevents a stale
+        # closed socket from overwriting a freshly reconnected socket for the same user).
+        replaced = False
         if code in self.rooms:
-            self.rooms[code].pop(user_id, None)
+            current = self.rooms[code].get(user_id)
+            if ws is not None and current is not None and current is not ws:
+                replaced = True
+            else:
+                self.rooms[code].pop(user_id, None)
             if not self.rooms[code]:
                 self.rooms.pop(code, None)
                 # Do NOT cancel countdown_tasks here: players briefly disconnect while
@@ -39,6 +47,46 @@ class ConnectionManager:
                 if task and not task.done():
                     task.cancel()
         await state_store.set_offline(user_id)
+
+        if replaced:
+            return
+
+        # Mark unfinished player as disconnected ("Left") during an active race and re-rank!
+        db = SessionLocal()
+        try:
+            room = db.query(GameRoom).filter(GameRoom.code == code).first()
+            if not room or room.status != "racing":
+                return
+            part = (
+                db.query(RoomParticipant)
+                .filter(RoomParticipant.room_id == room.id, RoomParticipant.user_id == user_id)
+                .first()
+            )
+            if not part or part.finished:
+                # Finished players keep their locked rank untouched!
+                return
+            part.disconnected = True
+            recalculate_ranks(room.participants)
+
+            all_done = all(p.finished or p.disconnected for p in room.participants)
+            if all_done:
+                room.status = "finished"
+                room.finished_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(room)
+            serialized = serialize_room(room, db)
+        finally:
+            db.close()
+
+        await self.broadcast(code, {"type": "room_update", "room": serialized})
+        if serialized["status"] == "finished":
+            await self.broadcast(code, {"type": "race_finished", "room": serialized})
+
+    def cancel_bot_simulation(self, room_code: str) -> None:
+        code = room_code.upper()
+        task = self.bot_tasks.pop(code, None)
+        if task and not task.done():
+            task.cancel()
 
     async def send_personal(self, ws: WebSocket, message: dict) -> None:
         try:
@@ -184,20 +232,22 @@ class ConnectionManager:
                         chars_per_sec = ((target_wpm * 5.0) / 60.0) * jitter
                         delta_pct = (chars_per_sec * tick / text_len) * 100.0
                         part.progress = min(100.0, part.progress + delta_pct)
-                        part.wpm = round(target_wpm * jitter, 1)
-                        part.accuracy = round(random.uniform(94.5, 99.4), 1)
+                        server_elapsed = max(0.5, compute_server_elapsed(room.started_at) or elapsed)
+                        bot_correct = int(round((part.progress / 100.0) * text_len))
+                        part.correct_chars = min(text_len, max(int(part.correct_chars or 0), bot_correct))
+                        part.incorrect_chars = max(0, int(part.correct_chars * 0.02))
+                        part.accuracy = compute_accuracy(part.correct_chars, part.incorrect_chars)
+                        part.wpm = compute_wpm(part.correct_chars, server_elapsed)
                         if part.progress >= 100.0:
                             part.finished = True
-                            part.finish_time_seconds = round(elapsed, 2)
+                            part.correct_chars = text_len
+                            part.finish_time_seconds = round(server_elapsed, 2)
+                            part.wpm = compute_wpm(part.correct_chars, part.finish_time_seconds)
+                            part.rank_locked = True
                         changed = True
 
                     if changed:
-                        ordered = sorted(
-                            room.participants,
-                            key=lambda x: (not x.finished, x.finish_time_seconds or 9999, -x.progress),
-                        )
-                        for idx, p in enumerate(ordered):
-                            p.position = idx + 1
+                        recalculate_ranks(room.participants)
                         db.commit()
                         db.refresh(room)
                         await self.broadcast(room_code, {
@@ -205,7 +255,7 @@ class ConnectionManager:
                             "room": serialize_room(room, db),
                         })
 
-                    if all_done:
+                    if all(p.finished or p.disconnected for p in room.participants):
                         room.status = "finished"
                         room.finished_at = datetime.now(timezone.utc)
                         db.commit()

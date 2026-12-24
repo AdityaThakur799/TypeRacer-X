@@ -12,6 +12,7 @@ from app.rate_limiter import rate_limit
 from app.redis_store import state_store
 from app.schemas import MatchmakingRequest, RoomCreateRequest, RoomJoinRequest, RoomReadyRequest
 from app.security import get_current_user
+from app.services.ranking import recalculate_ranks
 from app.services.text_generator import generate_passage
 
 router = APIRouter(prefix="/api", tags=["rooms"])
@@ -27,12 +28,21 @@ def _generate_room_code(db: Session) -> str:
 
 
 def serialize_room(room: GameRoom, db: Session) -> dict:
+    # Ensure server positions are always normalized & ordered consistently for all clients
+    ordered = sorted(
+        room.participants,
+        key=lambda part: (
+            int(getattr(part, "position", 999999)),
+            int(getattr(part, "user_id", 0)),
+        ),
+    )
     participants = []
-    for part in room.participants:
+    for part in ordered:
         user = db.query(User).filter(User.id == part.user_id).first()
         if not user:
             continue
         p = user.profile
+        is_disconnected = bool(getattr(part, "disconnected", False))
         participants.append({
             "user_id": user.id,
             "username": user.username,
@@ -46,13 +56,17 @@ def serialize_room(room: GameRoom, db: Session) -> dict:
             "vehicle_id": part.vehicle_id,
             "vehicle_color": part.vehicle_color,
             "progress": round(part.progress, 1),
+            "correct_chars": int(getattr(part, "correct_chars", 0)),
+            "incorrect_chars": int(getattr(part, "incorrect_chars", 0)),
             "wpm": round(part.wpm, 1),
             "accuracy": round(part.accuracy, 1),
-            "position": part.position,
-            "finished": part.finished,
+            "position": int(part.position),
+            "finished": bool(part.finished),
+            "rank_locked": bool(getattr(part, "rank_locked", False)),
+            "disconnected": is_disconnected,
+            "left": is_disconnected,
             "finish_time_seconds": part.finish_time_seconds,
         })
-    participants.sort(key=lambda x: (not x["finished"], x["finish_time_seconds"] or 9999, -x["progress"]))
     return {
         "id": room.id,
         "code": room.code,
@@ -66,6 +80,8 @@ def serialize_room(room: GameRoom, db: Session) -> dict:
         "duration_seconds": room.duration_seconds,
         "word_limit": room.word_limit,
         "passage_text": room.passage_text,
+        "started_at": room.started_at.isoformat() if room.started_at else None,
+        "finished_at": room.finished_at.isoformat() if room.finished_at else None,
         "participants": participants,
         "created_at": room.created_at.isoformat() if room.created_at else None,
     }
@@ -246,6 +262,89 @@ async def start_room_race(
     await state_store.set_room_state(room.code, {"status": room.status, "map_id": room.map_id})
 
     # Immediately broadcast countdown tick 3 to lobby peers and kick off synchronized server countdown
+    ws_manager.start_countdown(room.code)
+    return {"room": serialized, "session_id": sess.id}
+
+
+@router.post("/rooms/{code}/rematch")
+async def rematch_room(
+    code: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Resets every participant and race state cleanly for a fresh rematch."""
+    from app.ws.manager import ws_manager
+
+    room = db.query(GameRoom).filter(GameRoom.code == code.strip().upper()).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    is_member = any(p.user_id == current_user.id for p in room.participants)
+    if not is_member and room.host_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not a participant in this room")
+
+    # Idempotent if a rematch countdown is already underway
+    if room.status == "countdown":
+        existing_sess = (
+            db.query(RaceSession)
+            .filter(RaceSession.room_code == room.code)
+            .order_by(desc(RaceSession.created_at))
+            .first()
+        )
+        return {
+            "room": serialize_room(room, db),
+            "session_id": existing_sess.id if existing_sess else "",
+        }
+
+    # Cancel any leftover bot task from the previous race
+    ws_manager.cancel_bot_simulation(room.code)
+
+    # Fresh passage & clean race clock
+    room.passage_text = generate_passage(
+        content_mode=room.content_mode,
+        difficulty=room.difficulty,
+        word_limit=room.word_limit,
+        duration_seconds=room.duration_seconds,
+    )
+    room.status = "countdown"
+    room.started_at = None
+    room.finished_at = None
+
+    # Reset every participant completely
+    for idx, part in enumerate(sorted(room.participants, key=lambda p: p.user_id)):
+        part.progress = 0.0
+        part.correct_chars = 0
+        part.incorrect_chars = 0
+        part.wpm = 0.0
+        part.accuracy = 100.0
+        part.position = idx + 1
+        part.finished = False
+        part.rank_locked = False
+        part.disconnected = False
+        part.finish_time_seconds = None
+        part.is_ready = True
+
+    recalculate_ranks(room.participants)
+
+    sess = RaceSession(
+        id=str(uuid.uuid4()),
+        mode=room.mode,
+        map_id=room.map_id,
+        room_code=room.code,
+        difficulty=room.difficulty,
+        content_mode=room.content_mode,
+        duration_seconds=room.duration_seconds,
+        word_limit=room.word_limit,
+        passage_text=room.passage_text,
+        created_by=current_user.id,
+    )
+    db.add(sess)
+    db.commit()
+    db.refresh(room)
+    serialized = serialize_room(room, db)
+    await state_store.set_room_state(room.code, {"status": room.status, "map_id": room.map_id})
+
+    await ws_manager.broadcast(room.code, {"type": "rematch", "room": serialized, "session_id": sess.id})
     ws_manager.start_countdown(room.code)
     return {"room": serialized, "session_id": sess.id}
 

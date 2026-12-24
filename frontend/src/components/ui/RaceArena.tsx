@@ -454,12 +454,76 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
+          if (msg.type === 'rematch' && msg.room) {
+            // Reset EVERY local race state cleanly for the synchronized rematch!
+            submittedRef.current = false;
+            typedTextRef.current = '';
+            setTypedText('');
+            totalMistakesRef.current = 0;
+            totalHitsRef.current = 0;
+            streakRef.current = 0;
+            errorMapRef.current = {};
+            hitMapRef.current = {};
+            firstTrySeenRef.current = new Set();
+            startTimeRef.current = null;
+            lastKeyTimeRef.current = 0;
+            wasFastRef.current = false;
+            nitroEndAtRef.current = 0;
+            accelResetAtRef.current = 0;
+            physicsRef.current.isRacing = false;
+            physicsRef.current.playerSpeedKmh = 0;
+            physicsRef.current.playerAccelState = 'cruise';
+            physicsRef.current.playerProgress = 0;
+            setSummary(null);
+            setPassage(msg.room.passage_text || '');
+            passageRef.current = msg.room.passage_text || '';
+            if (msg.session_id) setSessionId(msg.session_id);
+            syncRemoteParticipants(msg.room.participants || []);
+            setHud({
+              speedKmh: 0,
+              accelState: 'cruise',
+              streak: 0,
+              elapsed: 0,
+              wpm: 0,
+              rawWpm: 0,
+              accuracy: 100,
+              errors: 0,
+              botSnapshots: [],
+            });
+            soundEngine.startMusic(config.mapId);
+            setCountdown(3);
+            setStatus('countdown');
+            statusRef.current = 'countdown';
+            return;
+          }
+
           if (msg.room?.passage_text && !passageRef.current) {
             setPassage(msg.room.passage_text);
             passageRef.current = msg.room.passage_text;
           }
           if (msg.room?.participants) {
-            syncRemoteParticipants(msg.room.participants);
+            const participants: RoomParticipant[] = msg.room.participants;
+            syncRemoteParticipants(participants);
+
+            // Keep results modal synced strictly to the authoritative server standings!
+            if (msg.type === 'room_update' || msg.type === 'race_finished') {
+              const serverMe = participants.find((p) => p.user_id === user?.id);
+              setSummary((prev) => {
+                if (!prev) return prev;
+                return {
+                  ...prev,
+                  standings: participants,
+                  totalPlayers: participants.length,
+                  position: serverMe ? serverMe.position : prev.position,
+                  wpm: serverMe && serverMe.finished ? serverMe.wpm : prev.wpm,
+                  accuracy: serverMe && serverMe.finished ? serverMe.accuracy : prev.accuracy,
+                  durationSeconds:
+                    serverMe && serverMe.finished && serverMe.finish_time_seconds != null
+                      ? serverMe.finish_time_seconds
+                      : prev.durationSeconds,
+                };
+              });
+            }
           }
 
           if (msg.type === 'countdown') {
@@ -477,6 +541,9 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
               statusRef.current !== 'finished')
           ) {
             beginMultiplayerRace();
+          } else if (msg.type === 'race_finished' && statusRef.current === 'racing') {
+            const elapsed = startTimeRef.current ? (performance.now() - startTimeRef.current) / 1000 : selectedDuration;
+            finishRace(elapsed);
           }
         } catch {}
       };
@@ -557,16 +624,24 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
     let standings: RoomParticipant[] | undefined;
 
     if (isMultiplayer) {
-      const merged = roomParticipants.map((p) =>
-        p.user_id === user?.id ? { ...p, progress: myProg, wpm: computedWpm, accuracy: computedAcc, finished: true } : p
-      );
-      merged.sort((a, b) => b.progress - a.progress || b.wpm - a.wpm);
-      position = Math.max(1, merged.findIndex((p) => p.user_id === user?.id) + 1);
-      totalPlayers = merged.length;
-      standings = merged;
+      // Send exact character counts so the SERVER computes WPM, accuracy, finish time, and rank!
+      const serverMe = roomParticipants.find((p) => p.user_id === user?.id);
+      const isFullFinish = typed.length >= text.length && text.length > 0;
       if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'progress', progress: 100, wpm: computedWpm, accuracy: computedAcc, elapsed: safeDur, finished: true }));
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'progress',
+            correct_chars: finalCorrect,
+            incorrect_chars: totalMistakesRef.current,
+            typed_chars: typed.length,
+            finished: isFullFinish,
+          })
+        );
       }
+      // Show latest server-ordered snapshot immediately; server room_update/race_finished updates it authoritatively!
+      standings = [...roomParticipants].sort((a, b) => a.position - b.position);
+      position = serverMe ? serverMe.position : 1;
+      totalPlayers = Math.max(1, standings.length);
     } else if (config.mode === 'solo' && botsRef.current.length > 0) {
       const bots = botsRef.current;
       position = bots.filter((b) => b.progress > myProg).length + 1;
@@ -820,20 +895,24 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
     return () => cancelAnimationFrame(rafId);
   }, [status, selectedDuration, finishRace]);
 
-  // Multiplayer WS progress sync (reads live HUD via ref so interval is NEVER torn down on ticks!)
+  // Multiplayer WS progress sync (sends raw char counts; server computes WPM, accuracy, time & rank!)
   useEffect(() => {
     if (status !== 'racing' || !isMultiplayer || !roomCode) return;
     const t = setInterval(() => {
       if (wsRef.current?.readyState !== WebSocket.OPEN) return;
-      const latest = hudRef.current;
+      const typed = typedTextRef.current;
+      const text = passageRef.current;
+      let correct = 0;
+      for (let i = 0; i < typed.length; i++) {
+        if (typed[i] === text[i]) correct++;
+      }
       wsRef.current.send(
         JSON.stringify({
           type: 'progress',
-          progress: physicsRef.current.playerProgress,
-          wpm: latest.wpm,
-          accuracy: latest.accuracy,
-          elapsed: latest.elapsed,
-          finished: typedTextRef.current.length >= passageRef.current.length && passageRef.current.length > 0,
+          correct_chars: correct,
+          incorrect_chars: totalMistakesRef.current,
+          typed_chars: typed.length,
+          finished: typed.length >= text.length && text.length > 0,
         })
       );
     }, 250);
@@ -944,19 +1023,44 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
   }, [finishRace, isMultiplayer, setupRace]);
 
   const progressRows = useMemo(() => {
-    const me = { id: 'player', name: user?.profile.display_name || 'You', color: config.vehicleColor, progress, wpm: hud.wpm, isPlayer: true };
-    if (isMultiplayer) {
-      return [
-        me,
-        ...roomParticipants
-          .filter((r) => r.user_id !== user?.id)
-          .map((r) => ({ id: String(r.user_id), name: r.display_name, color: r.vehicle_color, progress: r.progress, wpm: Math.round(r.wpm), isPlayer: false })),
-      ];
+    if (isMultiplayer && roomParticipants.length > 0) {
+      // Strictly follow server-assigned positions during multiplayer races!
+      return [...roomParticipants]
+        .sort((a, b) => a.position - b.position)
+        .map((r) => {
+          const isPlayer = r.user_id === user?.id;
+          return {
+            id: isPlayer ? 'player' : String(r.user_id),
+            name: r.display_name,
+            color: r.vehicle_color,
+            progress: isPlayer ? progress : r.progress,
+            wpm: isPlayer ? hud.wpm : Math.round(r.wpm),
+            position: r.position,
+            left: Boolean(r.disconnected || r.left),
+            isPlayer,
+          };
+        });
     }
-    return [me, ...hud.botSnapshots.map((b) => ({ ...b, isPlayer: false }))];
+    const me = {
+      id: 'player',
+      name: user?.profile.display_name || 'You',
+      color: config.vehicleColor,
+      progress,
+      wpm: hud.wpm,
+      position: 1,
+      left: false,
+      isPlayer: true,
+    };
+    return [me, ...hud.botSnapshots.map((b, i) => ({ ...b, position: i + 2, left: false, isPlayer: false }))];
   }, [config.vehicleColor, hud.botSnapshots, hud.wpm, isMultiplayer, progress, roomParticipants, user]);
 
-  const myPosition = progressRows.filter((r) => !r.isPlayer && r.progress > progress).length + 1;
+  const myPosition = useMemo(() => {
+    if (isMultiplayer && roomParticipants.length > 0) {
+      const me = roomParticipants.find((r) => r.user_id === user?.id);
+      if (me && me.position > 0) return me.position;
+    }
+    return progressRows.filter((r) => !r.isPlayer && r.progress > progress).length + 1;
+  }, [isMultiplayer, progress, progressRows, roomParticipants, user?.id]);
   const remainingTime = Math.max(0, Math.ceil(selectedDuration - hud.elapsed));
 
   // Fixed, non-moving word-aligned pages so characters NEVER jump or slide while typing!
@@ -1092,17 +1196,25 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
           <div className="flex-1 max-w-xl glass-card rounded-2xl px-4 py-2.5 hidden md:block">
             <div className="space-y-1.5">
               {progressRows.slice(0, 5).map((r) => (
-                <div key={r.id} className="flex items-center gap-2.5">
+                <div key={r.id} className={`flex items-center gap-2.5 ${r.left ? 'opacity-55' : ''}`}>
+                  <span className={`text-[10px] font-mono font-bold w-6 shrink-0 ${r.position === 1 ? 'text-amber-300' : 'text-slate-400'}`}>
+                    P{r.position}
+                  </span>
                   <span className={`text-[11px] w-24 truncate ${r.isPlayer ? 'font-bold text-white' : 'text-slate-400'}`}>
                     {r.name}
                   </span>
+                  {r.left && (
+                    <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 shrink-0">
+                      Left
+                    </span>
+                  )}
                   <div className="relative flex-1 h-2 bg-slate-800/80 rounded-full overflow-hidden">
                     <div
                       className="h-full rounded-full transition-all duration-150"
                       style={{ width: `${Math.min(100, r.progress)}%`, backgroundColor: r.color }}
                     />
                   </div>
-                  <span className="text-[10px] font-mono text-slate-300 w-14 text-right">{r.wpm} wpm</span>
+                  <span className="text-[10px] font-mono text-slate-300 w-14 text-right tabular-nums">{r.wpm} wpm</span>
                 </div>
               ))}
             </div>
@@ -1410,7 +1522,17 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
       {summary && (
         <ResultsModal
           summary={summary}
-          onRaceAgain={() => setupRace()}
+          onRaceAgain={async () => {
+            if (isMultiplayer && roomCode) {
+              try {
+                await apiFetch(`/rooms/${roomCode}/rematch`, { method: 'POST' });
+              } catch {
+                setupRace();
+              }
+            } else {
+              setupRace();
+            }
+          }}
           onPracticeWeakKeys={async () => {
             const loaded = await loadWeakKeys(isGuest);
             if (!loaded.ready) {

@@ -108,10 +108,15 @@ export interface RoomParticipant {
   vehicle_id: string;
   vehicle_color: string;
   progress: number;
+  correct_chars?: number;
+  incorrect_chars?: number;
   wpm: number;
   accuracy: number;
   position: number;
   finished: boolean;
+  rank_locked?: boolean;
+  disconnected?: boolean;
+  left?: boolean;
   finish_time_seconds?: number | null;
 }
 
@@ -128,6 +133,8 @@ export interface GameRoom {
   duration_seconds: number;
   word_limit: number;
   passage_text: string;
+  started_at?: string | null;
+  finished_at?: string | null;
   participants: RoomParticipant[];
   created_at?: string;
 }

@@ -16,6 +16,7 @@ from app.routers import auth, catalog, friends, leaderboard, races, rooms, setti
 from app.routers.rooms import serialize_room
 from app.security import decode_access_token
 from app.seed import seed_database
+from app.services.ranking import compute_server_elapsed, recalculate_ranks, validate_progress_payload
 from app.ws.manager import ws_manager
 
 logging.basicConfig(level=logging.INFO)
@@ -26,12 +27,26 @@ app_settings = get_settings()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
-    # Lightweight safe column migration for existing SQLite databases (static SQL only)
+    # Lightweight safe column migrations for existing databases (static SQL only)
     try:
-        cols = [c["name"] for c in inspect(engine).get_columns("user_settings")]
+        inspector = inspect(engine)
+        cols = [c["name"] for c in inspector.get_columns("user_settings")]
         if "engine_sound_profile" not in cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE user_settings ADD COLUMN engine_sound_profile VARCHAR(32) NOT NULL DEFAULT 'default'"))
+
+        rp_cols = [c["name"] for c in inspector.get_columns("room_participants")]
+        bool_false = "0" if engine.dialect.name == "sqlite" else "FALSE"
+        migrations = [
+            ("correct_chars", "INTEGER NOT NULL DEFAULT 0"),
+            ("incorrect_chars", "INTEGER NOT NULL DEFAULT 0"),
+            ("rank_locked", f"BOOLEAN NOT NULL DEFAULT {bool_false}"),
+            ("disconnected", f"BOOLEAN NOT NULL DEFAULT {bool_false}"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in rp_cols:
+                with engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE room_participants ADD COLUMN {col_name} {col_def}"))
     except Exception as exc:
         logger.warning("Schema migration check skipped: %s", exc)
     db = SessionLocal()
@@ -141,6 +156,18 @@ async def room_websocket(
     try:
         room = db.query(GameRoom).filter(GameRoom.code == code).first()
         if room:
+            # If this player previously disconnected mid-race, restore them while keeping progress!
+            part = (
+                db.query(RoomParticipant)
+                .filter(RoomParticipant.room_id == room.id, RoomParticipant.user_id == user_id)
+                .first()
+            )
+            if part and part.disconnected:
+                part.disconnected = False
+                recalculate_ranks(room.participants)
+                db.commit()
+                db.refresh(room)
+
             serialized = serialize_room(room, db)
             await ws_manager.broadcast(code, {"type": "room_update", "room": serialized})
             # Immediately sync late-connecting / screen-transitioning clients to live room phase!
@@ -156,6 +183,8 @@ async def room_websocket(
                     ws_manager.start_countdown(code)
             elif room.status == "racing":
                 await ws_manager.send_personal(websocket, {"type": "race_start", "room": serialized})
+            elif room.status == "finished":
+                await ws_manager.send_personal(websocket, {"type": "race_finished", "room": serialized})
     finally:
         db.close()
 
@@ -208,32 +237,61 @@ async def room_websocket(
                             ws_manager.start_countdown(code)
 
                 elif mtype == "progress":
+                    if room.status != "racing":
+                        continue
                     part = db.query(RoomParticipant).filter(
                         RoomParticipant.room_id == room.id, RoomParticipant.user_id == user_id
                     ).first()
-                    if part:
-                        part.progress = _safe_float(msg.get("progress", 0), 0.0, 0.0, 100.0)
-                        part.wpm = _safe_float(msg.get("wpm", 0), 0.0, 0.0, 240.0)
-                        part.accuracy = _safe_float(msg.get("accuracy", 100), 100.0, 0.0, 100.0)
-                        if msg.get("finished") and not part.finished:
-                            part.finished = True
-                            part.progress = 100.0
-                            part.finish_time_seconds = round(_safe_float(msg.get("elapsed", 0), 0.0, 0.5, 600.0), 2)
-                        ordered = sorted(
-                            room.participants,
-                            key=lambda x: (not x.finished, x.finish_time_seconds or 9999, -x.progress),
-                        )
-                        for idx, p in enumerate(ordered):
-                            p.position = idx + 1
-                        db.commit()
-                        db.refresh(room)
-                        await ws_manager.broadcast(code, {"type": "room_update", "room": serialize_room(room, db)})
+                    if not part:
+                        continue
+                    # Finished players' stats and rank are permanently locked!
+                    if part.finished:
+                        continue
 
-                        if all(p.finished for p in room.participants):
-                            room.status = "finished"
-                            room.finished_at = datetime.now(timezone.utc)
-                            db.commit()
-                            await ws_manager.broadcast(code, {"type": "race_finished", "room": serialize_room(room, db)})
+                    server_elapsed = compute_server_elapsed(room.started_at)
+                    ok, err_msg, stats = validate_progress_payload(
+                        msg,
+                        passage_len=len(room.passage_text),
+                        server_elapsed=server_elapsed,
+                        max_duration_seconds=room.duration_seconds,
+                    )
+                    if not ok or stats is None:
+                        await ws_manager.send_personal(
+                            websocket,
+                            {"type": "error", "message": err_msg or "Invalid progress update"},
+                        )
+                        continue
+
+                    # Any valid update from this player confirms they are connected
+                    part.disconnected = False
+                    part.correct_chars = stats["correct_chars"]
+                    part.incorrect_chars = stats["incorrect_chars"]
+                    part.progress = stats["progress"]
+                    part.wpm = stats["wpm"]
+                    part.accuracy = stats["accuracy"]
+
+                    if stats["finished"] and not part.finished:
+                        part.finished = True
+                        part.progress = 100.0
+                        # Finish time is ALWAYS measured by the server from room.started_at
+                        part.finish_time_seconds = stats["server_elapsed"]
+                        part.rank_locked = True
+
+                    recalculate_ranks(room.participants)
+
+                    time_expired = server_elapsed >= float(room.duration_seconds)
+                    all_done = all(p.finished or p.disconnected for p in room.participants)
+                    if all_done or time_expired:
+                        room.status = "finished"
+                        room.finished_at = datetime.now(timezone.utc)
+
+                    db.commit()
+                    db.refresh(room)
+                    serialized = serialize_room(room, db)
+                    await ws_manager.broadcast(code, {"type": "room_update", "room": serialized})
+
+                    if room.status == "finished":
+                        await ws_manager.broadcast(code, {"type": "race_finished", "room": serialized})
 
                 elif mtype == "ping":
                     await state_store.set_online(user_id)
@@ -242,7 +300,7 @@ async def room_websocket(
                 db.close()
 
     except WebSocketDisconnect:
-        await ws_manager.disconnect(code, user_id)
+        await ws_manager.disconnect(code, user_id, websocket)
     except Exception:
         logger.warning("WS connection error in room %s", code)
-        await ws_manager.disconnect(code, user_id)
+        await ws_manager.disconnect(code, user_id, websocket)

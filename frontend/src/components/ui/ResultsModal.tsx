@@ -181,29 +181,72 @@ export const ResultsModal: React.FC<ResultsModalProps> = ({
             <div className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
               Race Classification
             </div>
-            <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-              {summary.standings.map((p, idx) => (
-                <div
-                  key={p.user_id}
-                  className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-900/60 border border-slate-800 text-sm"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <span className={`font-mono font-bold w-6 ${idx === 0 ? 'text-amber-300' : 'text-slate-400'}`}>
-                      P{idx + 1}
-                    </span>
-                    <AvatarBadge avatar={p.avatar} color={p.avatar_color} size="sm" />
-                    <span className="font-medium text-white">{p.display_name}</span>
-                    {p.is_bot && (
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">AI</span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-4 font-mono text-xs">
-                    <span className="text-sky-300">{p.wpm} WPM</span>
-                    <span className="text-emerald-300">{p.accuracy}%</span>
-                    <span className="text-slate-400">{Math.round(p.progress)}%</span>
-                  </div>
-                </div>
-              ))}
+            <div className="rounded-2xl bg-slate-900/70 border border-slate-800 overflow-hidden">
+              <div className="overflow-x-auto max-h-56 overflow-y-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead className="sticky top-0 bg-slate-950/95 border-b border-slate-800 text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                    <tr>
+                      <th className="py-2.5 pl-3 pr-2">Rank</th>
+                      <th className="py-2.5 px-2">Player</th>
+                      <th className="py-2.5 px-2 text-right">Time</th>
+                      <th className="py-2.5 px-2 text-right">WPM</th>
+                      <th className="py-2.5 pl-2 pr-3 text-right">Accuracy</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 text-sm">
+                    {summary.standings.map((p) => {
+                      const isLeft = Boolean(p.disconnected || p.left);
+                      const rank = p.position || 1;
+                      const timeLabel = p.finished && p.finish_time_seconds != null
+                        ? `${Number(p.finish_time_seconds).toFixed(2)}s`
+                        : isLeft
+                          ? 'Left'
+                          : 'DNF';
+                      return (
+                        <tr
+                          key={p.user_id}
+                          className={isLeft ? 'opacity-65 bg-slate-950/40' : 'hover:bg-slate-800/30'}
+                        >
+                          <td className={`py-2.5 pl-3 pr-2 font-mono font-bold whitespace-nowrap ${
+                            rank === 1 && p.finished ? 'text-amber-300' : 'text-slate-300'
+                          }`}>
+                            P{rank}
+                          </td>
+                          <td className="py-2.5 px-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <AvatarBadge avatar={p.avatar} color={p.avatar_color} size="sm" />
+                              <span className="font-medium text-white truncate max-w-[140px]">
+                                {p.display_name}
+                              </span>
+                              {p.is_bot && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0">
+                                  AI
+                                </span>
+                              )}
+                              {isLeft && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 shrink-0">
+                                  Left
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className={`py-2.5 px-2 text-right font-mono text-xs whitespace-nowrap tabular-nums ${
+                            isLeft ? 'text-rose-300' : p.finished ? 'text-white' : 'text-slate-400'
+                          }`}>
+                            {timeLabel}
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono text-xs whitespace-nowrap tabular-nums text-sky-300">
+                            {p.wpm}
+                          </td>
+                          <td className="py-2.5 pl-2 pr-3 text-right font-mono text-xs whitespace-nowrap tabular-nums text-emerald-300">
+                            {p.accuracy}%
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}
