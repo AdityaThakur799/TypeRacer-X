@@ -1,22 +1,50 @@
 import logging
-from sqlalchemy import create_engine, event
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
-db_url = settings.DATABASE_URL
-# Render/Neon/Heroku often supply postgres:// which SQLAlchemy 2 requires as postgresql://
-if db_url.startswith("postgres://"):
-    db_url = db_url.replace("postgres://", "postgresql://", 1)
-# Neon serverless Postgres requires SSL; ensure sslmode=require if not specified
-if "neon.tech" in db_url and "sslmode=" not in db_url:
-    sep = "&" if "?" in db_url else "?"
-    db_url = f"{db_url}{sep}sslmode=require"
+DB_BACKEND = "sqlite"
+DB_FALLBACK_REASON = ""
+
+
+def _normalize_database_url(raw: str) -> str:
+    url = (raw or "").strip()
+    # Handle accidental "psql 'postgresql://...'" copy-paste from Neon dashboard
+    if url.lower().startswith("psql "):
+        url = url[5:].strip()
+    # Strip matching surrounding quotes
+    if len(url) >= 2 and url[0] == url[-1] and url[0] in ("'", '"'):
+        url = url[1:-1].strip()
+    # Render/Neon/Heroku often supply postgres:// which SQLAlchemy 2 requires as postgresql://
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql://", 1)
+    # Neon serverless Postgres: ensure sslmode=require and strip channel_binding
+    # (channel_binding=require can fail on older libpq builds inside Debian Slim).
+    if "neon.tech" in url and url.startswith("postgresql"):
+        parts = urlsplit(url)
+        query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() != "channel_binding"]
+        if not any(k.lower() == "sslmode" for k, _ in query):
+            query.append(("sslmode", "require"))
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    return url
+
+
+raw_url = (settings.DATABASE_URL or "").strip()
+db_url = _normalize_database_url(raw_url)
 connect_args = {}
 
+if not db_url:
+    db_url = "sqlite:///./typeverse.db"
+    DB_FALLBACK_REASON = "DATABASE_URL_EMPTY"
+
 if db_url.startswith("sqlite"):
+    DB_BACKEND = "sqlite"
+    if not DB_FALLBACK_REASON:
+        DB_FALLBACK_REASON = "DATABASE_URL_NOT_SET" if raw_url == "sqlite:///./typeverse.db" else "SQLITE_CONFIGURED"
     connect_args = {"check_same_thread": False}
     engine = create_engine(db_url, connect_args=connect_args, future=True)
 
@@ -28,10 +56,18 @@ if db_url.startswith("sqlite"):
 else:
     try:
         # pool_recycle=300 prevents stale connections after Neon auto-suspend
-        engine = create_engine(db_url, pool_pre_ping=True, pool_recycle=300, future=True)
+        candidate = create_engine(db_url, pool_pre_ping=True, pool_recycle=300, future=True)
+        # Verify real connectivity right away so misconfigured URLs are caught loudly
+        with candidate.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        engine = candidate
+        DB_BACKEND = engine.dialect.name
+        logger.info("Connected to persistent database backend: %s", DB_BACKEND)
     except Exception as exc:
-        logger.warning("Could not initialize database engine (%s), falling back to SQLite", type(exc).__name__)
+        DB_FALLBACK_REASON = f"CONNECT_FAILED:{type(exc).__name__}"
+        logger.error("Could not initialize database engine (%s), falling back to SQLite", type(exc).__name__)
         db_url = "sqlite:///./typeverse.db"
+        DB_BACKEND = "sqlite"
         engine = create_engine(db_url, connect_args={"check_same_thread": False}, future=True)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, future=True)

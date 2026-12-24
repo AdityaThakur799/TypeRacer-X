@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import inspect, text
 from app.config import get_settings
-from app.database import Base, SessionLocal, engine
+from app.database import Base, DB_BACKEND, DB_FALLBACK_REASON, SessionLocal, engine
 from app.models import GameRoom, RoomParticipant, User
 from app.redis_store import state_store
 from app.routers import auth, catalog, friends, leaderboard, races, rooms, settings as settings_router, stats, users
@@ -116,6 +116,9 @@ def health():
     return {
         "status": "ok",
         "service": "typeverse-backend",
+        "database": DB_BACKEND,
+        "persistent": DB_BACKEND != "sqlite",
+        "db_note": DB_FALLBACK_REASON or "ok",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
