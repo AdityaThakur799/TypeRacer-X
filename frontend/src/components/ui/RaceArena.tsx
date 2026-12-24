@@ -1644,7 +1644,10 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
               }`}
             >
               <div className="font-mono font-semibold text-lg md:text-[21px] leading-[1.85] tracking-[0.02em] min-h-[5.8rem] whitespace-pre-wrap">
-                {visibleChars.map((ch, localIdx) => {
+                {visibleChars.length === 0 ? (
+                  <span className="text-slate-500 text-sm font-mono">Preparing track & passage...</span>
+                ) : (
+                  visibleChars.map((ch, localIdx) => {
                   const absIdx = activePage.start + localIdx;
                   const isTyped = absIdx < typedText.length;
                   const isCorrect = isTyped && typedText[absIdx] === ch;
@@ -1668,7 +1671,8 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
                       {ch}
                     </span>
                   );
-                })}
+                })
+                )}
               </div>
 
               <div className="flex items-center justify-between mt-3 pt-2.5 border-t border-slate-800 text-[11px] font-mono text-slate-300">

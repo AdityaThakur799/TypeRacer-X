@@ -72,46 +72,68 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const isGuest = Boolean(user?.is_guest);
 
-  const refreshCatalog = useCallback(async () => {
+  const refreshCatalog = useCallback(async (timeoutMs = 20000) => {
     const [mRes, vRes] = await Promise.all([
-      apiFetch<{ maps: MapInfo[] }>('/maps'),
-      apiFetch<{ vehicles: VehicleInfo[] }>('/vehicles'),
+      apiFetch<{ maps: MapInfo[] }>('/maps', { timeoutMs }),
+      apiFetch<{ vehicles: VehicleInfo[] }>('/vehicles', { timeoutMs }),
     ]);
     setMaps(mRes.maps);
     setVehicles(vRes.vehicles);
   }, []);
 
-  const refreshUser = useCallback(async () => {
+  const refreshUser = useCallback(async (timeoutMs = 20000) => {
     if (!getToken()) {
       setUser(null);
       return;
     }
     try {
-      const meRes = await apiFetch<{ user: User }>('/auth/me');
+      const meRes = await apiFetch<{ user: User }>('/auth/me', { timeoutMs });
       setUser(meRes.user);
       if (!meRes.user.is_guest) {
-        const sRes = await apiFetch<{ settings: UserSettings }>('/settings');
+        const sRes = await apiFetch<{ settings: UserSettings }>('/settings', { timeoutMs });
         const merged = { ...DEFAULT_SETTINGS, ...sRes.settings, ...soundEngine.getStoredPrefs() };
         setSettings(merged);
         soundEngine.updateSettings(merged);
       }
-    } catch {
+    } catch (err: any) {
+      // Only clear token on real auth errors, NOT when the server is briefly waking up
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('waking up') || msg.includes('failed to fetch')) {
+        return;
+      }
       setToken(null);
       setUser(null);
     }
   }, []);
 
   useEffect(() => {
+    let alive = true;
+    // Fast initial timeout (4s) so the UI NEVER freezes on "Initializing TypeRacer X..."
+    // during a Render free-tier cold start (~40-80s).
     (async () => {
       try {
-        await refreshCatalog();
-        await refreshUser();
-      } catch (err) {
-        console.error('Bootstrap error:', err);
+        await refreshCatalog(4000);
+        if (alive && getToken()) {
+          await refreshUser(4000);
+        }
+      } catch {
+        // Server is likely waking up — unlock the UI right away and retry silently in background
+        if (alive) setLoading(false);
+        try {
+          await refreshCatalog(75000);
+          if (alive && getToken()) {
+            await refreshUser(30000);
+          }
+        } catch (err) {
+          console.error('Background bootstrap error:', err);
+        }
       } finally {
-        setLoading(false);
+        if (alive) setLoading(false);
       }
     })();
+    return () => {
+      alive = false;
+    };
   }, [refreshCatalog, refreshUser]);
 
   const login = async (identifier: string, password: string) => {
