@@ -22,14 +22,37 @@ class RegisterRequest(BaseModel):
     password: str = Field(..., min_length=6, max_length=128)
     display_name: Optional[str] = Field(None, min_length=2, max_length=60)
 
+    @field_validator("username", "email", mode="before")
+    @classmethod
+    def strip_required(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def clean_display_name(cls, v):
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped if stripped else None
+        return v
+
 
 class LoginRequest(BaseModel):
     identifier: str = Field(..., min_length=2, max_length=120)  # username or email
     password: str = Field(..., min_length=1, max_length=128)
 
+    @field_validator("identifier", mode="before")
+    @classmethod
+    def strip_identifier(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
 
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def strip_email(cls, v):
+        return v.strip() if isinstance(v, str) else v
 
 
 class GuestSessionRequest(BaseModel):

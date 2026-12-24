@@ -131,14 +131,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const register = async (username: string, email: string, password: string, displayName?: string) => {
+    const cleanUsername = username.trim();
+    const cleanEmail = email.trim();
+    const cleanDisplayName = displayName?.trim() || undefined;
     const res = await apiFetch<{ access_token: string; user: User }>('/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ username, email, password, display_name: displayName }),
+      body: JSON.stringify({
+        username: cleanUsername,
+        email: cleanEmail,
+        password,
+        display_name: cleanDisplayName,
+      }),
     });
     setToken(res.access_token);
     setUser(res.user);
     setAuthView(null);
-    await refreshCatalog();
+    await Promise.all([
+      refreshCatalog().catch(() => {}),
+      apiFetch<{ settings: UserSettings }>('/settings')
+        .then((sRes) => {
+          const merged = { ...DEFAULT_SETTINGS, ...sRes.settings, ...soundEngine.getStoredPrefs() };
+          setSettings(merged);
+          soundEngine.updateSettings(merged);
+        })
+        .catch(() => {}),
+    ]);
   };
 
   const continueAsGuest = async (nickname = 'Guest Pilot') => {

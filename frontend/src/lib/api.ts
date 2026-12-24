@@ -12,6 +12,37 @@ export function setToken(token: string | null): void {
   }
 }
 
+function formatApiError(data: any, status: number): string {
+  const detail = data?.detail ?? data?.message;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail;
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const messages = detail.map((item: any) => {
+      if (typeof item === 'string') return item;
+      const loc = Array.isArray(item?.loc) ? item.loc[item.loc.length - 1] : '';
+      const field = loc === 'username'
+        ? 'Username'
+        : loc === 'email'
+          ? 'Email'
+          : loc === 'password'
+            ? 'Password'
+            : loc === 'display_name'
+              ? 'Display name'
+              : loc === 'identifier'
+                ? 'Username or email'
+                : String(loc || '');
+      const msg = String(item?.msg || 'is invalid');
+      if (loc === 'username' && msg.toLowerCase().includes('pattern')) {
+        return 'Username can only use letters, numbers, and underscores (_), with no spaces.';
+      }
+      return field ? `${field}: ${msg}` : msg;
+    });
+    return messages.join(' • ');
+  }
+  return `Request failed (${status})`;
+}
+
 export async function apiFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
@@ -27,7 +58,7 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || data.message || `Request failed (${res.status})`);
+    throw new Error(formatApiError(data, res.status));
   }
   return data as T;
 }

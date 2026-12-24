@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import User, UserProfile, UserSettings
@@ -54,39 +55,54 @@ def serialize_user(user: User) -> dict:
     "/register",
     response_model=AuthResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(rate_limit("auth_register", max_requests=6, window_seconds=60))],
+    dependencies=[Depends(rate_limit("auth_register", max_requests=15, window_seconds=60))],
 )
 def register(payload: RegisterRequest, db: Session = Depends(get_db)):
     username = payload.username.strip().lower()
     email = payload.email.strip().lower()
 
-    exists = db.query(User).filter(or_(User.username == username, User.email == email)).first()
-    if exists:
+    username_taken = db.query(User.id).filter(User.username == username).first()
+    if username_taken:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Username or email is already registered",
+            detail="That username is already taken. Please choose another username.",
         )
 
-    user = User(
-        username=username,
-        email=email,
-        password_hash=hash_password(payload.password),
-        last_seen=datetime.now(timezone.utc),
-    )
-    db.add(user)
-    db.flush()
+    email_taken = db.query(User.id).filter(User.email == email).first()
+    if email_taken:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with that email already exists. Try logging in instead.",
+        )
 
-    profile = UserProfile(
-        user_id=user.id,
-        display_name=(payload.display_name or payload.username).strip(),
-        avatar="apex",
-        avatar_color="#38bdf8",
-        unlocked_vehicles=["vx-gt", "strada-coupe", "pulse-bike"],
-    )
-    db.add(profile)
-    db.add(UserSettings(user_id=user.id))
-    db.commit()
-    db.refresh(user)
+    display_name = (payload.display_name or payload.username).strip()
+    try:
+        user = User(
+            username=username,
+            email=email,
+            password_hash=hash_password(payload.password),
+            last_seen=datetime.now(timezone.utc),
+        )
+        db.add(user)
+        db.flush()
+
+        profile = UserProfile(
+            user_id=user.id,
+            display_name=display_name,
+            avatar="apex",
+            avatar_color="#38bdf8",
+            unlocked_vehicles=["vx-gt", "strada-coupe", "pulse-bike"],
+        )
+        db.add(profile)
+        db.add(UserSettings(user_id=user.id))
+        db.commit()
+        db.refresh(user)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="That username or email is already registered.",
+        )
 
     token = create_access_token(user.id, user.username)
     return AuthResponse(access_token=token, user=serialize_user(user))
@@ -95,7 +111,7 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
 @router.post(
     "/login",
     response_model=AuthResponse,
-    dependencies=[Depends(rate_limit("auth_login", max_requests=12, window_seconds=60))],
+    dependencies=[Depends(rate_limit("auth_login", max_requests=25, window_seconds=60))],
 )
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
     identifier = payload.identifier.strip().lower()
