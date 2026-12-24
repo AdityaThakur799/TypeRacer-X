@@ -1,3 +1,4 @@
+import importlib.util
 import logging
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from sqlalchemy import create_engine, event, text
@@ -19,9 +20,11 @@ def _normalize_database_url(raw: str) -> str:
     # Strip matching surrounding quotes
     if len(url) >= 2 and url[0] == url[-1] and url[0] in ("'", '"'):
         url = url[1:-1].strip()
-    # Render/Neon/Heroku often supply postgres:// which SQLAlchemy 2 requires as postgresql://
+    # Normalize scheme: postgres:// or postgresql+<driver>:// -> postgresql://
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql://", 1)
+    elif url.startswith(("postgresql+asyncpg://", "postgresql+psycopg://", "postgresql+psycopg2://", "postgresql+pg8000://")):
+        url = "postgresql://" + url.split("://", 1)[1]
     # Neon serverless Postgres: ensure sslmode=require and strip channel_binding
     # (channel_binding=require can fail on older libpq builds inside Debian Slim).
     if "neon.tech" in url and url.startswith("postgresql"):
@@ -30,6 +33,12 @@ def _normalize_database_url(raw: str) -> str:
         if not any(k.lower() == "sslmode" for k, _ in query):
             query.append(("sslmode", "require"))
         url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    # Auto-pick whichever sync Postgres driver is installed (psycopg2 or psycopg v3)
+    if url.startswith("postgresql://"):
+        has_psycopg2 = importlib.util.find_spec("psycopg2") is not None
+        has_psycopg3 = importlib.util.find_spec("psycopg") is not None
+        if not has_psycopg2 and has_psycopg3:
+            url = url.replace("postgresql://", "postgresql+psycopg://", 1)
     return url
 
 
@@ -64,8 +73,9 @@ else:
         DB_BACKEND = engine.dialect.name
         logger.info("Connected to persistent database backend: %s", DB_BACKEND)
     except Exception as exc:
-        DB_FALLBACK_REASON = f"CONNECT_FAILED:{type(exc).__name__}"
-        logger.error("Could not initialize database engine (%s), falling back to SQLite", type(exc).__name__)
+        extra = f":{exc.name}" if isinstance(exc, ModuleNotFoundError) and getattr(exc, "name", None) else ""
+        DB_FALLBACK_REASON = f"CONNECT_FAILED:{type(exc).__name__}{extra}"
+        logger.error("Could not initialize database engine (%s%s), falling back to SQLite", type(exc).__name__, extra)
         db_url = "sqlite:///./typeverse.db"
         DB_BACKEND = "sqlite"
         engine = create_engine(db_url, connect_args={"check_same_thread": False}, future=True)
