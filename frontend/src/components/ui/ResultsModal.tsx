@@ -204,14 +204,18 @@ export const ResultsModal: React.FC<ResultsModalProps> = ({
                       <th className="py-2.5 pl-3 pr-2">Rank</th>
                       <th className="py-2.5 px-2">Player</th>
                       <th className="py-2.5 px-2 text-right">Time</th>
-                      <th className="py-2.5 px-2 text-right">WPM</th>
-                      <th className="py-2.5 pl-2 pr-3 text-right">Accuracy</th>
+                      <th className="py-2.5 px-2 text-right">Net WPM</th>
+                      <th className="py-2.5 px-2 text-right">Accuracy</th>
+                      <th className="py-2.5 pl-2 pr-3 text-right">Chars</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70 text-sm">
                     {summary.standings.map((p) => {
                       const isLeft = Boolean(p.disconnected || p.left);
                       const rank = p.position || 1;
+                      const correctCount = p.correct_chars ?? 0;
+                      const mistakeCount = p.incorrect_chars ?? 0;
+                      const noActivity = !p.finished && correctCount === 0 && mistakeCount === 0 && p.progress === 0;
                       const timeLabel = p.finished && p.finish_time_seconds != null
                         ? `${Number(p.finish_time_seconds).toFixed(2)}s`
                         : isLeft
@@ -223,7 +227,7 @@ export const ResultsModal: React.FC<ResultsModalProps> = ({
                           className={isLeft ? 'opacity-65 bg-slate-950/40' : 'hover:bg-slate-800/30'}
                         >
                           <td className={`py-2.5 pl-3 pr-2 font-mono font-bold whitespace-nowrap ${
-                            rank === 1 && p.finished ? 'text-amber-300' : 'text-slate-300'
+                            rank === 1 && !isLeft ? 'text-amber-300' : 'text-slate-300'
                           }`}>
                             P{rank}
                           </td>
@@ -253,8 +257,11 @@ export const ResultsModal: React.FC<ResultsModalProps> = ({
                           <td className="py-2.5 px-2 text-right font-mono text-xs whitespace-nowrap tabular-nums text-sky-300">
                             {p.wpm}
                           </td>
-                          <td className="py-2.5 pl-2 pr-3 text-right font-mono text-xs whitespace-nowrap tabular-nums text-emerald-300">
-                            {p.accuracy}%
+                          <td className="py-2.5 px-2 text-right font-mono text-xs whitespace-nowrap tabular-nums text-emerald-300">
+                            {noActivity ? '—' : `${p.accuracy}%`}
+                          </td>
+                          <td className="py-2.5 pl-2 pr-3 text-right font-mono text-xs whitespace-nowrap tabular-nums text-slate-300">
+                            {noActivity ? '0' : `${correctCount} (${Math.round(p.progress)}%)`}
                           </td>
                         </tr>
                       );

@@ -117,6 +117,8 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
   const pendingSummaryRef = useRef<RaceFinishSummary | null>(null);
   const lastRaceFinishedRef = useRef<RoomParticipant[] | null>(null);
   const finalizeFallbackTimerRef = useRef<number | null>(null);
+  const finishRaceRef = useRef<(d: number) => void>(() => {});
+  const lastKeystrokePushRef = useRef<number>(0);
 
   // Lightweight throttled HUD state (updated ~8Hz so React never stalls 3D rendering!)
   const [hud, setHud] = useState({
@@ -586,7 +588,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
             beginMultiplayerRace();
           } else if (msg.type === 'race_finished' && statusRef.current === 'racing') {
             const elapsed = startTimeRef.current ? (performance.now() - startTimeRef.current) / 1000 : selectedDuration;
-            finishRace(elapsed);
+            finishRaceRef.current(elapsed);
           }
         } catch {}
       };
@@ -667,21 +669,55 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
     let standings: RoomParticipant[] | undefined;
 
     if (isMultiplayer) {
-      // Send exact character counts + final=true so the server computes net WPM, accuracy & ONE final ranking!
+      // Send exact character counts + final=true over BOTH WebSocket (fast path) and
+      // HTTP /rooms/{code}/final (guaranteed delivery fallback + late-tab grace!).
       const serverMe = roomParticipants.find((p) => p.user_id === user?.id);
       const isFullFinish = typed.length >= text.length && text.length > 0;
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'progress',
-            correct_chars: finalCorrect,
-            incorrect_chars: totalMistakesRef.current,
-            typed_chars: typed.length,
-            final: true,
-            finished: true,
-            reason: isFullFinish ? 'passage' : 'timer',
+      const finalPayload = {
+        correct_chars: finalCorrect,
+        incorrect_chars: totalMistakesRef.current,
+        typed_chars: typed.length,
+        final: true,
+        finished: true,
+        reason: isFullFinish ? 'passage' : 'timer',
+      };
+      const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
+      if (wsOpen) {
+        wsRef.current?.send(JSON.stringify({ type: 'progress', ...finalPayload }));
+      }
+      // Always confirm via HTTP fallback if WS isn't open or room may be finalizing
+      if (roomCode && (!wsOpen || lastRaceFinishedRef.current !== null)) {
+        apiFetch<{ room?: { participants: RoomParticipant[]; status: string } }>(`/rooms/${roomCode}/final`, {
+          method: 'POST',
+          body: JSON.stringify(finalPayload),
+        })
+          .then((res) => {
+            if (res.room?.participants) {
+              const parts = res.room.participants;
+              setRoomParticipants(parts);
+              if (res.room.status === 'finished') {
+                lastRaceFinishedRef.current = parts;
+                const me = parts.find((p) => p.user_id === user?.id);
+                setAwaitingFinalResults(false);
+                setSummary((prev) => {
+                  const base = prev || pendingSummaryRef.current;
+                  if (!base) return prev;
+                  return {
+                    ...base,
+                    standings: parts,
+                    totalPlayers: parts.length,
+                    position: me ? me.position : base.position,
+                    wpm: me ? me.wpm : base.wpm,
+                    accuracy: me ? me.accuracy : base.accuracy,
+                    correctChars: me && me.correct_chars != null ? me.correct_chars : base.correctChars,
+                    durationSeconds:
+                      me && me.finish_time_seconds != null ? me.finish_time_seconds : base.durationSeconds,
+                  };
+                });
+              }
+            }
           })
-        );
+          .catch(() => {});
       }
       standings = [...roomParticipants].sort((a, b) => a.position - b.position);
       position = serverMe ? serverMe.position : 1;
@@ -825,15 +861,46 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
         if (finalizeFallbackTimerRef.current !== null) {
           window.clearTimeout(finalizeFallbackTimerRef.current);
         }
-        finalizeFallbackTimerRef.current = window.setTimeout(() => {
+        finalizeFallbackTimerRef.current = window.setTimeout(async () => {
+          // Never display stale local rankings if WS dropped — pull the authoritative table from server!
+          let syncedParts: RoomParticipant[] | null = lastRaceFinishedRef.current;
+          if (!syncedParts && roomCode) {
+            try {
+              const latest = await apiFetch<{ room?: { participants: RoomParticipant[] } }>(`/rooms/code/${roomCode}`);
+              if (latest.room?.participants?.length) {
+                syncedParts = latest.room.participants;
+                setRoomParticipants(syncedParts);
+              }
+            } catch {}
+          }
           setAwaitingFinalResults(false);
-          setSummary((prev) => prev || pendingSummaryRef.current);
+          setSummary((prev) => {
+            if (prev) return prev;
+            const base = pendingSummaryRef.current;
+            if (!base) return prev;
+            if (!syncedParts) return base;
+            const me = syncedParts.find((p) => p.user_id === user?.id);
+            return {
+              ...base,
+              standings: syncedParts,
+              totalPlayers: syncedParts.length,
+              position: me ? me.position : base.position,
+              wpm: me ? me.wpm : base.wpm,
+              accuracy: me ? me.accuracy : base.accuracy,
+              correctChars: me && me.correct_chars != null ? me.correct_chars : base.correctChars,
+              durationSeconds:
+                me && me.finish_time_seconds != null ? me.finish_time_seconds : base.durationSeconds,
+            };
+          });
         }, 11000);
       }
     } else {
       setSummary(builtSummary);
     }
-  }, [config, isGuest, isMultiplayer, isWeakKeysMode, mapName, refreshUser, roomParticipants, sessionId, user, weakKeyBaseline]);
+  }, [config, isGuest, isMultiplayer, isWeakKeysMode, mapName, refreshUser, roomCode, roomParticipants, sessionId, user, weakKeyBaseline]);
+
+  // Keep latest finishRace in a ref so ws.onmessage never invokes a stale mount-time closure
+  finishRaceRef.current = finishRace;
 
   // 60 FPS RequestAnimationFrame Physics Loop (zero React re-render lag!) + Throttled 10Hz HUD updater
   useEffect(() => {
@@ -1095,6 +1162,29 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
       if (next.length >= text.length) {
         const finalDur = startTimeRef.current ? (performance.now() - startTimeRef.current) / 1000 : 1;
         finishRace(finalDur);
+        return;
+      }
+
+      // Immediately push throttled progress on keystrokes too (not only setInterval)
+      // so background-tab throttling never freezes a player at 0 WPM for other racers.
+      if (isMultiplayer && wsRef.current?.readyState === WebSocket.OPEN) {
+        const nowTs = performance.now();
+        if (nowTs - lastKeystrokePushRef.current >= 220) {
+          lastKeystrokePushRef.current = nowTs;
+          let okCount = 0;
+          for (let i = 0; i < next.length; i++) {
+            if (next[i] === text[i]) okCount++;
+          }
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'progress',
+              correct_chars: okCount,
+              incorrect_chars: totalMistakesRef.current,
+              typed_chars: next.length,
+              finished: false,
+            })
+          );
+        }
       }
     };
 

@@ -126,10 +126,8 @@ class ConnectionManager:
             if not room or room.status == "finished":
                 return
             recalculate_ranks(room.participants)
-            for p in room.participants:
-                if not p.disconnected:
-                    p.finished = True
-                    p.rank_locked = True
+            # Only lock players who actually submitted their final stats; players who timed out
+            # before their browser sent final stats can still deliver them within the 8s grace window.
             room.status = "finished"
             room.finished_at = datetime.now(timezone.utc)
             db.commit()

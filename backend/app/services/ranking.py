@@ -145,13 +145,16 @@ def validate_progress_payload(
 
 
 def recalculate_ranks(participants: Iterable) -> List:
-    """Authoritative server ranking by NET WPM (highest first), then ACCURACY (highest first).
+    """Authoritative server ranking by NET WPM, ACCURACY, SPEED & STATS.
 
-    Rules enforced:
+    Deterministic order so EVERY browser sees the EXACT same ranking:
     1. Connected players rank above disconnected ("Left") players.
-    2. Ranked strictly by net WPM descending, then accuracy descending.
-    3. Deterministic tie-break: correct_chars descending, then user_id ascending.
-    4. Disconnected players ("Left") are ALWAYS placed last.
+    2. Net WPM (highest first) — combines typing speed and accuracy.
+    3. Accuracy % (highest first) — tie-break on equal net WPM.
+    4. Correct characters typed (highest first).
+    5. Progress % (highest first).
+    6. Finish time (fastest first, if finished).
+    7. User ID (ascending) — guaranteed deterministic tie-break.
     """
     items = list(participants)
     if not items:
@@ -160,12 +163,17 @@ def recalculate_ranks(participants: Iterable) -> List:
     connected = [p for p in items if not getattr(p, "disconnected", False)]
     left = [p for p in items if getattr(p, "disconnected", False)]
 
-    sort_key = lambda p: (
-        -round(float(getattr(p, "wpm", 0.0)), 1),
-        -round(float(getattr(p, "accuracy", 0.0)), 1),
-        -int(getattr(p, "correct_chars", 0)),
-        int(getattr(p, "user_id", 0)),
-    )
+    def sort_key(p):
+        ft = getattr(p, "finish_time_seconds", None)
+        finish_val = float(ft) if ft is not None else float("inf")
+        return (
+            -round(float(getattr(p, "wpm", 0.0)), 1),
+            -round(float(getattr(p, "accuracy", 0.0)), 1),
+            -int(getattr(p, "correct_chars", 0)),
+            -round(float(getattr(p, "progress", 0.0)), 1),
+            finish_val,
+            int(getattr(p, "user_id", 0)),
+        )
 
     connected.sort(key=sort_key)
     left.sort(key=sort_key)

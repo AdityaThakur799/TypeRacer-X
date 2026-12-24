@@ -229,6 +229,53 @@ class TestMultiplayerRanking(unittest.TestCase):
                     self.assertEqual([x[0] for x in order1], [u2["id"], u1["id"], u3["id"]])
                     self.assertEqual([x[1] for x in order1], [1, 2, 3])
                     self.assertTrue(all(x[2] > 0 for x in order1))
+
+                # Also test HTTP /final fallback with late grace: simulate room finalized while Cara had NOT submitted yet
+                cr2 = client.post(
+                    "/api/rooms/create",
+                    json={
+                        "map_id": "neon-cyber-city",
+                        "max_players": 8,
+                        "difficulty": "medium",
+                        "content_mode": "sentences",
+                        "duration_seconds": 60,
+                        "word_limit": 0,
+                    },
+                    headers=h1,
+                )
+                code2 = cr2.json()["room"]["code"]
+                plen2 = len(cr2.json()["room"]["passage_text"])
+                self.assertEqual(client.post("/api/rooms/join", json={"code": code2}, headers=h2).status_code, 200)
+                self.assertEqual(client.post("/api/rooms/join", json={"code": code2}, headers=h3).status_code, 200)
+                db = SessionLocal()
+                try:
+                    room2 = db.query(GameRoom).filter(GameRoom.code == code2).first()
+                    room2.status = "finished"
+                    room2.started_at = datetime.now(timezone.utc) - timedelta(seconds=60)
+                    room2.finished_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+                    db.commit()
+                finally:
+                    db.close()
+
+                # Cara submits late via HTTP /final within the 8s grace window -> accepted & ranked!
+                rf_a = client.post(
+                    f"/api/rooms/{code2}/final",
+                    json={"correct_chars": min(plen2, 160), "incorrect_chars": 8, "typed_chars": min(plen2, 160), "reason": "timer"},
+                    headers=h1,
+                )
+                rf_c = client.post(
+                    f"/api/rooms/{code2}/final",
+                    json={"correct_chars": min(plen2, 210), "incorrect_chars": 2, "typed_chars": min(plen2, 210), "reason": "timer"},
+                    headers=h3,
+                )
+                self.assertEqual(rf_a.status_code, 200)
+                self.assertEqual(rf_c.status_code, 200)
+                self.assertTrue(rf_c.json()["accepted"])
+                # GET /rooms/code/{code2} returns identical authoritative table (Cara P1 > Alice P2 > Bob P3)
+                final_room = client.get(f"/api/rooms/code/{code2}").json()["room"]["participants"]
+                self.assertEqual([p["user_id"] for p in final_room], [u3["id"], u1["id"], u2["id"]])
+                self.assertEqual([p["position"] for p in final_room], [1, 2, 3])
+                self.assertGreater(final_room[0]["wpm"], final_room[1]["wpm"])
         finally:
             if prev_db is None:
                 os.environ.pop("DATABASE_URL", None)

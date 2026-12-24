@@ -237,7 +237,13 @@ async def room_websocket(
                             ws_manager.start_countdown(code)
 
                 elif mtype == "progress":
-                    if room.status != "racing":
+                    if room.status == "finished":
+                        # Allow late first-time final submission within 8s after race_finished
+                        # (e.g. backgrounded browser tab finishing slightly after timeout).
+                        is_late_final = bool(msg.get("final", False) or msg.get("finished", False))
+                        if not is_late_final or not room.finished_at or compute_server_elapsed(room.finished_at) > 8.0:
+                            continue
+                    elif room.status != "racing":
                         continue
                     part = db.query(RoomParticipant).filter(
                         RoomParticipant.room_id == room.id, RoomParticipant.user_id == user_id
@@ -245,7 +251,7 @@ async def room_websocket(
                     if not part:
                         continue
                     # Already submitted final stats for this race
-                    if part.finished:
+                    if part.finished and part.rank_locked:
                         continue
 
                     server_elapsed = compute_server_elapsed(room.started_at)
@@ -280,8 +286,9 @@ async def room_websocket(
 
                     recalculate_ranks(room.participants)
 
+                    was_finished = room.status == "finished"
                     all_done = all(p.finished or p.disconnected for p in room.participants)
-                    if all_done:
+                    if all_done and not was_finished:
                         room.status = "finished"
                         room.finished_at = datetime.now(timezone.utc)
                         ws_manager.cancel_finalize(code)
@@ -289,15 +296,15 @@ async def room_websocket(
                     db.commit()
                     db.refresh(room)
                     serialized = serialize_room(room, db)
-                    await ws_manager.broadcast(code, {"type": "room_update", "room": serialized})
-
                     if room.status == "finished":
                         await ws_manager.broadcast(code, {"type": "race_finished", "room": serialized})
-                    elif should_schedule_finalize or server_elapsed >= float(room.duration_seconds):
-                        ws_manager.schedule_finalize(
-                            code,
-                            timeout_seconds=4.0 if server_elapsed >= float(room.duration_seconds) else finalize_timeout,
-                        )
+                    else:
+                        await ws_manager.broadcast(code, {"type": "room_update", "room": serialized})
+                        if should_schedule_finalize or server_elapsed >= float(room.duration_seconds):
+                            ws_manager.schedule_finalize(
+                                code,
+                                timeout_seconds=4.0 if server_elapsed >= float(room.duration_seconds) else finalize_timeout,
+                            )
 
                 elif mtype == "ping":
                     await state_store.set_online(user_id)
