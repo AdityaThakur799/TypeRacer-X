@@ -22,6 +22,7 @@ class StateStore:
         self._kv: Dict[str, str] = {}
         self._presence: Dict[int, float] = {}
         self._queue: List[dict] = []
+        self._invites: Dict[int, List[dict]] = {}
 
     async def connect(self) -> None:
         if not settings.REDIS_URL or aioredis is None:
@@ -102,6 +103,47 @@ class StateStore:
         cutoff = time.time() - 90
         self._queue = [q for q in self._queue if q["joined_at"] > cutoff]
         return list(self._queue)
+
+    # ---------- Race Invites (5-minute TTL) ----------
+    async def add_invite(self, target_user_id: int, invite: dict, ttl_seconds: int = 300) -> None:
+        now = time.time()
+        entry = {**invite, "expires_at": now + ttl_seconds}
+        existing = [
+            i for i in self._invites.get(target_user_id, [])
+            if i.get("expires_at", 0) > now
+            and not (i.get("from_user_id") == entry.get("from_user_id") and i.get("room_code") == entry.get("room_code"))
+        ]
+        existing.insert(0, entry)
+        self._invites[target_user_id] = existing[:10]
+        if self._connected and self._redis:
+            await self._redis.set(
+                f"invites:{target_user_id}",
+                json.dumps(self._invites[target_user_id]),
+                ex=ttl_seconds,
+            )
+
+    async def get_invites(self, target_user_id: int) -> List[dict]:
+        now = time.time()
+        raw_list: Optional[List[dict]] = None
+        if self._connected and self._redis:
+            raw = await self._redis.get(f"invites:{target_user_id}")
+            if raw:
+                try:
+                    raw_list = json.loads(raw)
+                except json.JSONDecodeError:
+                    raw_list = []
+        if raw_list is None:
+            raw_list = self._invites.get(target_user_id, [])
+        active = [i for i in raw_list if i.get("expires_at", 0) > now]
+        self._invites[target_user_id] = active
+        return active
+
+    async def dismiss_invite(self, target_user_id: int, invite_id: str) -> None:
+        active = await self.get_invites(target_user_id)
+        remaining = [i for i in active if i.get("id") != invite_id]
+        self._invites[target_user_id] = remaining
+        if self._connected and self._redis:
+            await self._redis.set(f"invites:{target_user_id}", json.dumps(remaining), ex=300)
 
 
 state_store = StateStore()

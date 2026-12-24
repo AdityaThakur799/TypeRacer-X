@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-  BarChart3, Flag, Gauge, Home, Keyboard, LogIn, LogOut, Menu, Settings, Trophy, Users, X,
+  BarChart3, Bell, Check, Flag, Gauge, Home, Keyboard, LogIn, LogOut, Menu, Play, Settings, Trophy, Users, X,
 } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { NavPage, RaceLaunchConfig } from './types';
+import { GameRoom, NavPage, RaceLaunchConfig } from './types';
+import { apiFetch } from './lib/api';
 import { AuthScreen } from './pages/AuthScreen';
 import { HomeDashboard } from './pages/HomeDashboard';
 import { PlayHub } from './pages/PlayHub';
@@ -31,10 +32,73 @@ const NAV_ITEMS: Array<{ id: NavPage; label: string; icon: React.FC<{ className?
 ];
 
 const Shell: React.FC = () => {
-  const { user, isGuest, loading, authView, openAuth, closeAuth, logout } = useAuth();
+  const { user, isGuest, loading, maps, authView, openAuth, closeAuth, logout } = useAuth();
   const [page, setPage] = useState<NavPage>('home');
   const [activeRace, setActiveRace] = useState<RaceLaunchConfig | null>(null);
+  const [pendingRoom, setPendingRoom] = useState<GameRoom | null>(null);
+  const [invites, setInvites] = useState<any[]>([]);
+  const [inviteBusy, setInviteBusy] = useState<string | null>(null);
   const [mobileMenu, setMobileMenu] = useState(false);
+
+  // Presence heartbeat (keeps user ONLINE across the whole app & receives race invites)
+  useEffect(() => {
+    if (!user || isGuest) {
+      setInvites([]);
+      return;
+    }
+    let alive = true;
+    const ping = async () => {
+      try {
+        const res = await apiFetch<{ online: boolean; invites?: any[] }>('/friends/heartbeat', {
+          method: 'POST',
+        });
+        if (alive && Array.isArray(res.invites)) {
+          setInvites(res.invites);
+        }
+      } catch {}
+    };
+    ping();
+    const timer = window.setInterval(ping, 12000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') ping();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [user?.id, isGuest]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleOpenRoom = (room: GameRoom) => {
+    setActiveRace(null);
+    setPendingRoom(room);
+    setPage('multiplayer');
+    setMobileMenu(false);
+  };
+
+  const handleAcceptInvite = async (inv: any) => {
+    setInviteBusy(inv.id);
+    try {
+      const res = await apiFetch<{ room: GameRoom }>('/rooms/join', {
+        method: 'POST',
+        body: JSON.stringify({ code: inv.room_code }),
+      });
+      await apiFetch(`/friends/invites/${inv.id}/dismiss`, { method: 'POST' }).catch(() => {});
+      setInvites((prev) => prev.filter((x) => x.id !== inv.id));
+      handleOpenRoom(res.room);
+    } catch {
+      await apiFetch(`/friends/invites/${inv.id}/dismiss`, { method: 'POST' }).catch(() => {});
+      setInvites((prev) => prev.filter((x) => x.id !== inv.id));
+    } finally {
+      setInviteBusy(null);
+    }
+  };
+
+  const handleDismissInvite = async (invId: string) => {
+    setInvites((prev) => prev.filter((x) => x.id !== invId));
+    await apiFetch(`/friends/invites/${invId}/dismiss`, { method: 'POST' }).catch(() => {});
+  };
 
   if (loading) {
     return (
@@ -218,14 +282,76 @@ const Shell: React.FC = () => {
         <main className="flex-1 p-5 md:p-7 lg:p-8 max-w-7xl w-full mx-auto">
           {page === 'home' && <HomeDashboard onNavigate={navigate} onLaunchRace={setActiveRace} />}
           {page === 'play' && <PlayHub onLaunchRace={setActiveRace} />}
-          {page === 'multiplayer' && <MultiplayerPage onLaunchRace={setActiveRace} />}
+          {page === 'multiplayer' && (
+            <MultiplayerPage
+              onLaunchRace={setActiveRace}
+              initialRoom={pendingRoom}
+              onClearInitialRoom={() => setPendingRoom(null)}
+            />
+          )}
           {page === 'practice' && <PracticePage onLaunchRace={setActiveRace} />}
           {page === 'leaderboard' && <LeaderboardPage />}
           {page === 'statistics' && <StatisticsPage />}
-          {page === 'friends' && <FriendsPage />}
+          {page === 'friends' && <FriendsPage onOpenRoom={handleOpenRoom} />}
           {page === 'settings' && <SettingsPage />}
         </main>
       </div>
+
+      {/* Live Race Invite Notifications */}
+      {invites.length > 0 && (
+        <div className="fixed top-16 right-4 z-50 w-80 max-w-[calc(100vw-2rem)] space-y-2.5">
+          {invites.slice(0, 3).map((inv) => {
+            const mapName = maps.find((m) => m.id === inv.map_id)?.name || inv.map_id;
+            const mins = Math.max(1, Math.round((inv.duration_seconds || 60) / 60));
+            return (
+              <div
+                key={inv.id}
+                className="glass-panel rounded-2xl p-4 border border-emerald-400/40 shadow-2xl shadow-emerald-950/40 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <AvatarBadge avatar={inv.from_avatar || 'apex'} color={inv.from_avatar_color || '#38bdf8'} size="sm" online />
+                    <div className="min-w-0">
+                      <div className="text-xs font-mono uppercase tracking-wider text-emerald-400 flex items-center gap-1">
+                        <Bell className="w-3 h-3" /> Race Invite
+                      </div>
+                      <div className="text-sm font-semibold text-white truncate">
+                        {inv.from_display_name} invited you!
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => handleDismissInvite(inv.id)}
+                    aria-label="Dismiss invite"
+                    className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="text-[11px] font-mono text-slate-300 bg-slate-950/70 rounded-lg px-2.5 py-1.5">
+                  {mapName} • {mins}m • Room <span className="text-sky-300 font-bold">{inv.room_code}</span>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    disabled={inviteBusy === inv.id}
+                    onClick={() => handleAcceptInvite(inv)}
+                    className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-display font-bold text-xs transition"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    {inviteBusy === inv.id ? 'Joining...' : 'Join Race'}
+                  </button>
+                  <button
+                    onClick={() => handleDismissInvite(inv.id)}
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition flex items-center gap-1"
+                  >
+                    <Check className="w-3.5 h-3.5 hidden" /> Later
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

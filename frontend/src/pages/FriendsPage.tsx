@@ -1,16 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { Check, LogIn, Search, UserMinus, UserPlus, Users, X } from 'lucide-react';
+import { Check, LogIn, Search, Send, UserMinus, UserPlus, Users, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
+import { GameRoom } from '../types';
 import { AvatarBadge } from '../components/ui/AvatarBadge';
 
-export const FriendsPage: React.FC = () => {
+interface FriendsPageProps {
+  onOpenRoom?: (room: GameRoom) => void;
+}
+
+export const FriendsPage: React.FC<FriendsPageProps> = ({ onOpenRoom }) => {
   const { isGuest, openAuth } = useAuth();
   const [friends, setFriends] = useState<any[]>([]);
   const [incoming, setIncoming] = useState<any[]>([]);
   const [query, setQuery] = useState('');
   const [searchResults, setSearchResults] = useState<any[]>([]);
   const [message, setMessage] = useState('');
+  const [invitingId, setInvitingId] = useState<number | null>(null);
+  const [invitedIds, setInvitedIds] = useState<Record<number, boolean>>({});
 
   const loadFriends = async () => {
     if (isGuest) return;
@@ -23,6 +30,10 @@ export const FriendsPage: React.FC = () => {
 
   useEffect(() => {
     loadFriends();
+    if (isGuest) return;
+    // Refresh live ONLINE / OFFLINE status every 8 seconds
+    const timer = window.setInterval(loadFriends, 8000);
+    return () => window.clearInterval(timer);
   }, [isGuest]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (isGuest) {
@@ -84,6 +95,29 @@ export const FriendsPage: React.FC = () => {
   const remove = async (id: number) => {
     await apiFetch(`/friends/${id}`, { method: 'DELETE' });
     loadFriends();
+  };
+
+  const inviteToRace = async (friend: any) => {
+    setMessage('');
+    setInvitingId(friend.id);
+    try {
+      const res = await apiFetch<{ message: string; room: GameRoom }>(`/friends/${friend.id}/invite`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setInvitedIds((prev) => ({ ...prev, [friend.id]: true }));
+      setMessage(res.message || `Invite sent to ${friend.display_name}!`);
+      if (res.room && onOpenRoom) {
+        onOpenRoom(res.room);
+      }
+      window.setTimeout(() => {
+        setInvitedIds((prev) => ({ ...prev, [friend.id]: false }));
+      }, 3000);
+    } catch (err: any) {
+      setMessage(err.message || 'Could not send race invite');
+    } finally {
+      setInvitingId(null);
+    }
   };
 
   return (
@@ -181,23 +215,38 @@ export const FriendsPage: React.FC = () => {
         ) : (
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
             {friends.map((f) => (
-              <div key={f.id} className="p-4 rounded-2xl bg-slate-900/75 border border-slate-800 flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <AvatarBadge avatar={f.avatar} color={f.avatar_color} size="md" online={f.online} />
-                  <div>
-                    <div className="font-semibold text-white text-sm">{f.display_name}</div>
-                    <div className="text-[11px] font-mono text-slate-400">Lv.{f.level} • {f.best_wpm} WPM</div>
-                    <div className={`text-[10px] font-mono ${f.online ? 'text-emerald-400' : 'text-slate-500'}`}>
-                      {f.online ? 'ONLINE' : 'OFFLINE'}
+              <div key={f.id} className="p-4 rounded-2xl bg-slate-900/75 border border-slate-800 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <AvatarBadge avatar={f.avatar} color={f.avatar_color} size="md" online={f.online} />
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white text-sm truncate">{f.display_name}</div>
+                      <div className="text-[11px] font-mono text-slate-400">Lv.{f.level} • {f.best_wpm} WPM</div>
+                      <div className={`text-[10px] font-mono flex items-center gap-1.5 mt-0.5 ${f.online ? 'text-emerald-400' : 'text-slate-500'}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${f.online ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]' : 'bg-slate-600'}`} />
+                        {f.online ? 'ONLINE' : 'OFFLINE'}
+                      </div>
                     </div>
                   </div>
+                  <button
+                    onClick={() => remove(f.id)}
+                    className="p-2 rounded-lg hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 transition shrink-0"
+                    title="Remove friend"
+                  >
+                    <UserMinus className="w-4 h-4" />
+                  </button>
                 </div>
                 <button
-                  onClick={() => remove(f.id)}
-                  className="p-2 rounded-lg hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 transition"
-                  title="Remove friend"
+                  disabled={invitingId === f.id}
+                  onClick={() => inviteToRace(f)}
+                  className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-semibold text-xs transition disabled:opacity-60"
                 >
-                  <UserMinus className="w-4 h-4" />
+                  <Send className="w-3.5 h-3.5" />
+                  {invitedIds[f.id]
+                    ? 'Invite Sent!'
+                    : invitingId === f.id
+                      ? 'Sending...'
+                      : 'Invite to Race'}
                 </button>
               </div>
             ))}

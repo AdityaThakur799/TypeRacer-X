@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Play, Plus, RefreshCw, Shield, Users, Zap } from 'lucide-react';
+import { Check, Copy, Play, Plus, RefreshCw, Send, Shield, Users, Zap } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch, buildWsUrl } from '../lib/api';
 import { GameRoom, RaceLaunchConfig } from '../types';
@@ -17,16 +17,24 @@ const MP_DURATIONS = [
 
 interface MultiplayerPageProps {
   onLaunchRace: (cfg: RaceLaunchConfig) => void;
+  initialRoom?: GameRoom | null;
+  onClearInitialRoom?: () => void;
 }
 
-export const MultiplayerPage: React.FC<MultiplayerPageProps> = ({ onLaunchRace }) => {
-  const { user, maps } = useAuth();
+export const MultiplayerPage: React.FC<MultiplayerPageProps> = ({
+  onLaunchRace,
+  initialRoom,
+  onClearInitialRoom,
+}) => {
+  const { user, isGuest, maps } = useAuth();
   const [selectedMap, setSelectedMap] = useState(user?.profile.selected_map_id || 'neon-cyber-city');
   const [difficulty, setDifficulty] = useState('medium');
   const [durationSeconds, setDurationSeconds] = useState(60);
   const [joinCode, setJoinCode] = useState('');
   const [activeRooms, setActiveRooms] = useState<GameRoom[]>([]);
-  const [room, setRoom] = useState<GameRoom | null>(null);
+  const [room, setRoom] = useState<GameRoom | null>(initialRoom || null);
+  const [friends, setFriends] = useState<any[]>([]);
+  const [invitedIds, setInvitedIds] = useState<Record<number, boolean>>({});
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -62,11 +70,47 @@ export const MultiplayerPage: React.FC<MultiplayerPageProps> = ({ onLaunchRace }
   };
 
   useEffect(() => {
+    if (initialRoom) {
+      setRoom(initialRoom);
+      onClearInitialRoom?.();
+    }
+  }, [initialRoom]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
     fetchActive();
     return () => {
       wsRef.current?.close();
     };
   }, []);
+
+  useEffect(() => {
+    if (!room || isGuest) return;
+    const loadFriends = async () => {
+      try {
+        const res = await apiFetch('/friends');
+        setFriends(res.friends || []);
+      } catch {}
+    };
+    loadFriends();
+    const timer = window.setInterval(loadFriends, 8000);
+    return () => window.clearInterval(timer);
+  }, [room?.code, isGuest]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleInviteFriend = async (friendId: number) => {
+    if (!room) return;
+    try {
+      await apiFetch(`/friends/${friendId}/invite`, {
+        method: 'POST',
+        body: JSON.stringify({ room_code: room.code }),
+      });
+      setInvitedIds((prev) => ({ ...prev, [friendId]: true }));
+      window.setTimeout(() => {
+        setInvitedIds((prev) => ({ ...prev, [friendId]: false }));
+      }, 3000);
+    } catch (err: any) {
+      setError(err.message || 'Could not send invite');
+    }
+  };
 
   useEffect(() => {
     if (!room) {
@@ -292,6 +336,42 @@ export const MultiplayerPage: React.FC<MultiplayerPageProps> = ({ onLaunchRace }
               </div>
             ))}
           </div>
+
+          {/* Invite Friends directly into this lobby */}
+          {!isGuest && friends.length > 0 && (
+            <div className="px-6 pb-6">
+              <div className="rounded-2xl bg-slate-950/70 border border-slate-800 p-4 space-y-2.5">
+                <div className="text-xs font-mono uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                  <Send className="w-3.5 h-3.5" /> Invite Friends to Room {room.code}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {friends.map((f) => {
+                    const alreadyIn = room.participants.some((p) => p.user_id === f.id);
+                    return (
+                      <button
+                        key={f.id}
+                        disabled={alreadyIn}
+                        onClick={() => handleInviteFriend(f.id)}
+                        className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-medium transition ${
+                          alreadyIn
+                            ? 'bg-slate-900 border-slate-800 text-slate-500 cursor-default'
+                            : invitedIds[f.id]
+                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                              : 'bg-slate-900 hover:bg-emerald-500/15 border-slate-700 hover:border-emerald-400/40 text-white'
+                        }`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${f.online ? 'bg-emerald-400' : 'bg-slate-600'}`} />
+                        {f.display_name}
+                        <span className="text-[10px] font-mono opacity-80">
+                          {alreadyIn ? 'In Room' : invitedIds[f.id] ? 'Sent!' : 'Invite'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
