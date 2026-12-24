@@ -37,6 +37,21 @@ interface ResultsModalProps {
   onDashboard: () => void;
 }
 
+function formatOrdinal(n: number): string {
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  switch (n % 10) {
+    case 1:
+      return `${n}st`;
+    case 2:
+      return `${n}nd`;
+    case 3:
+      return `${n}rd`;
+    default:
+      return `${n}th`;
+  }
+}
+
 export const ResultsModal: React.FC<ResultsModalProps> = ({
   summary,
   onRaceAgain,
@@ -76,7 +91,7 @@ export const ResultsModal: React.FC<ResultsModalProps> = ({
                 ? 'Practice Complete!'
                 : summary.position === 1
                   ? 'Victory!'
-                  : `Finished P${summary.position}`}
+                  : `You finished ${formatOrdinal(summary.position)}`}
             </h2>
             <p className="text-sm text-slate-400">{summary.mapName}</p>
           </div>

@@ -296,8 +296,9 @@ async def rematch_room(
             "session_id": existing_sess.id if existing_sess else "",
         }
 
-    # Cancel any leftover bot task from the previous race
+    # Cancel any leftover bot or finalize task from the previous race
     ws_manager.cancel_bot_simulation(room.code)
+    ws_manager.cancel_finalize(room.code)
 
     # Fresh passage & clean race clock
     room.passage_text = generate_passage(

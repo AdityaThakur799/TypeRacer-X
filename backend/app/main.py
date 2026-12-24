@@ -244,7 +244,7 @@ async def room_websocket(
                     ).first()
                     if not part:
                         continue
-                    # Finished players' stats and rank are permanently locked!
+                    # Already submitted final stats for this race
                     if part.finished:
                         continue
 
@@ -262,7 +262,6 @@ async def room_websocket(
                         )
                         continue
 
-                    # Any valid update from this player confirms they are connected
                     part.disconnected = False
                     part.correct_chars = stats["correct_chars"]
                     part.incorrect_chars = stats["incorrect_chars"]
@@ -270,20 +269,22 @@ async def room_websocket(
                     part.wpm = stats["wpm"]
                     part.accuracy = stats["accuracy"]
 
-                    if stats["finished"] and not part.finished:
+                    should_schedule_finalize = False
+                    finalize_timeout = 8.0
+                    if stats["finished"]:
                         part.finished = True
-                        part.progress = 100.0
-                        # Finish time is ALWAYS measured by the server from room.started_at
                         part.finish_time_seconds = stats["server_elapsed"]
                         part.rank_locked = True
+                        should_schedule_finalize = True
+                        finalize_timeout = 4.0 if stats.get("is_timer_end") else 8.0
 
                     recalculate_ranks(room.participants)
 
-                    time_expired = server_elapsed >= float(room.duration_seconds)
                     all_done = all(p.finished or p.disconnected for p in room.participants)
-                    if all_done or time_expired:
+                    if all_done:
                         room.status = "finished"
                         room.finished_at = datetime.now(timezone.utc)
+                        ws_manager.cancel_finalize(code)
 
                     db.commit()
                     db.refresh(room)
@@ -292,6 +293,11 @@ async def room_websocket(
 
                     if room.status == "finished":
                         await ws_manager.broadcast(code, {"type": "race_finished", "room": serialized})
+                    elif should_schedule_finalize or server_elapsed >= float(room.duration_seconds):
+                        ws_manager.schedule_finalize(
+                            code,
+                            timeout_seconds=4.0 if server_elapsed >= float(room.duration_seconds) else finalize_timeout,
+                        )
 
                 elif mtype == "ping":
                     await state_store.set_online(user_id)

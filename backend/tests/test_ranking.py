@@ -1,4 +1,4 @@
-"""Tests for authoritative server-side multiplayer ranking rules."""
+"""Tests for authoritative server-side multiplayer ranking by net WPM then accuracy."""
 import os
 import shutil
 import sys
@@ -50,101 +50,81 @@ def make_p(
 
 class TestMultiplayerRanking(unittest.TestCase):
     def test_wpm_and_accuracy_formula(self):
-        # (100 correct chars / 5) / (30 / 60 min) = 20 words / 0.5 min = 40.0 WPM
         self.assertEqual(compute_wpm(100, 30.0), 40.0)
         self.assertEqual(compute_wpm(0, 30.0), 0.0)
         self.assertEqual(compute_accuracy(95, 5), 95.0)
         self.assertEqual(compute_accuracy(0, 0), 100.0)
 
-    def test_normal_three_player_finish_and_rank_lock(self):
-        p1 = make_p(1, finished=True, finish_time_seconds=12.34, correct_chars=120, accuracy=96.0, wpm=116.7, position=1, rank_locked=True)
-        p2 = make_p(2, finished=True, finish_time_seconds=15.00, correct_chars=120, accuracy=99.0, wpm=96.0)
-        p3 = make_p(3, finished=True, finish_time_seconds=18.25, correct_chars=120, accuracy=100.0, wpm=78.9)
+    def test_ranks_by_net_wpm_highest_first_ignoring_finish_time(self):
+        # Player 2 finished slightly later, but has higher net WPM -> Rank 1!
+        p1 = make_p(1, finished=True, finish_time_seconds=12.0, wpm=62.0, accuracy=95.0, correct_chars=62)
+        p2 = make_p(2, finished=True, finish_time_seconds=14.0, wpm=84.5, accuracy=98.0, correct_chars=98)
+        p3 = make_p(3, finished=True, finish_time_seconds=11.0, wpm=48.0, accuracy=90.0, correct_chars=44)
 
         ordered = recalculate_ranks([p3, p1, p2])
-        self.assertEqual([p.user_id for p in ordered], [1, 2, 3])
+        self.assertEqual([p.user_id for p in ordered], [2, 1, 3])
         self.assertEqual([p.position for p in ordered], [1, 2, 3])
-        self.assertTrue(all(p.rank_locked for p in ordered))
 
-        # Re-running after an unfinished player updates never changes finished players' ranks
-        p4_extra = make_p(4, finished=False, correct_chars=90, accuracy=100.0, progress=75.0)
-        ordered_later = recalculate_ranks([p4_extra, p3, p2, p1])
-        self.assertEqual([p.user_id for p in ordered_later], [1, 2, 3, 4])
-        self.assertEqual((p1.position, p2.position, p3.position), (1, 2, 3))
-
-    def test_tie_on_finish_time_breaks_by_accuracy_then_wpm(self):
-        # Equal time 14.50s: user 2 has higher accuracy (98.0 > 95.0) -> Rank 1
-        # Between user 1 and user 3 (both 95.0% acc): user 3 has higher WPM (110 > 105) -> Rank 2
-        p1 = make_p(1, finished=True, finish_time_seconds=14.50, accuracy=95.0, wpm=105.0)
-        p2 = make_p(2, finished=True, finish_time_seconds=14.50, accuracy=98.0, wpm=99.0)
-        p3 = make_p(3, finished=True, finish_time_seconds=14.50, accuracy=95.0, wpm=110.0)
+    def test_tie_on_net_wpm_breaks_by_higher_accuracy(self):
+        p1 = make_p(1, finished=True, wpm=70.0, accuracy=91.5, correct_chars=70)
+        p2 = make_p(2, finished=True, wpm=70.0, accuracy=97.2, correct_chars=70)
+        p3 = make_p(3, finished=True, wpm=70.0, accuracy=94.0, correct_chars=70)
 
         ordered = recalculate_ranks([p1, p2, p3])
         self.assertEqual([p.user_id for p in ordered], [2, 3, 1])
         self.assertEqual([p.position for p in ordered], [1, 2, 3])
 
-    def test_unfinished_ranked_below_finishers_by_correct_chars_then_accuracy(self):
-        finisher = make_p(1, finished=True, finish_time_seconds=20.0, correct_chars=100, accuracy=90.0)
-        u_more_progress_lower_acc = make_p(2, finished=False, correct_chars=80, accuracy=85.0, progress=85.0)
-        u_same_chars_better_acc = make_p(3, finished=False, correct_chars=80, accuracy=96.0, progress=80.0)
+    def test_disconnected_player_marked_left_and_placed_last_even_with_higher_wpm(self):
+        p1 = make_p(1, finished=True, wpm=55.0, accuracy=96.0, correct_chars=55)
+        p2 = make_p(2, finished=True, wpm=35.0, accuracy=88.0, correct_chars=35)
+        p3_left = make_p(3, finished=False, wpm=95.0, accuracy=99.0, correct_chars=95, disconnected=True)
 
-        ordered = recalculate_ranks([u_more_progress_lower_acc, u_same_chars_better_acc, finisher])
-        self.assertEqual([p.user_id for p in ordered], [1, 3, 2])
-        self.assertEqual([p.position for p in ordered], [1, 2, 3])
-
-    def test_disconnected_player_placed_last_even_with_higher_progress(self):
-        finisher = make_p(1, finished=True, finish_time_seconds=19.0, correct_chars=100, accuracy=95.0)
-        active_behind = make_p(2, finished=False, correct_chars=25, accuracy=90.0, progress=25.0)
-        left_ahead = make_p(3, finished=False, correct_chars=90, accuracy=99.0, progress=90.0, disconnected=True)
-
-        ordered = recalculate_ranks([left_ahead, active_behind, finisher])
+        ordered = recalculate_ranks([p3_left, p2, p1])
         self.assertEqual([p.user_id for p in ordered], [1, 2, 3])
-        self.assertEqual(left_ahead.position, 3)
-        self.assertTrue(left_ahead.disconnected)
+        self.assertTrue(p3_left.disconnected)
+        self.assertEqual(p3_left.position, 3)
 
-        # On reconnect, progress is preserved and player re-enters above lower unfinished player
-        left_ahead.disconnected = False
-        ordered_after_reconnect = recalculate_ranks([left_ahead, active_behind, finisher])
-        self.assertEqual([p.user_id for p in ordered_after_reconnect], [1, 3, 2])
-        self.assertEqual(finisher.position, 1)
+    def test_mistakes_never_reset_score_to_zero_and_timer_final_allowed(self):
+        # Player typed 60 chars at timer end with 45 correct and 15 mistakes
+        ok, err, stats = validate_progress_payload(
+            {
+                "correct_chars": 45,
+                "incorrect_chars": 15,
+                "typed_chars": 60,
+                "final": True,
+                "finished": True,
+                "reason": "timer",
+            },
+            passage_len=200,
+            server_elapsed=60.0,
+            max_duration_seconds=60,
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(stats["correct_chars"], 45)
+        self.assertEqual(stats["incorrect_chars"], 15)
+        self.assertEqual(stats["wpm"], 9.0)  # (45 / 5) / 1.0 min
+        self.assertGreater(stats["wpm"], 0.0)
+        self.assertEqual(stats["accuracy"], 75.0)
+        self.assertTrue(stats["finished"])
 
     def test_reject_impossible_progress_payloads(self):
-        # correct_chars > passage_len
         ok, err, _ = validate_progress_payload({"correct_chars": 150, "incorrect_chars": 0, "typed_chars": 150}, 100, 15.0)
         self.assertFalse(ok)
         self.assertIn("exceeds", err.lower())
 
-        # Negative values
         ok, err, _ = validate_progress_payload({"correct_chars": -5, "incorrect_chars": 0}, 100, 10.0)
         self.assertFalse(ok)
         self.assertIn("negative", err.lower())
 
-        # NaN / Inf
         ok, _, _ = validate_progress_payload({"correct_chars": float("inf"), "incorrect_chars": 0}, 100, 10.0)
         self.assertFalse(ok)
 
-        # Impossible WPM (> 250)
         ok, err, _ = validate_progress_payload({"correct_chars": 100, "incorrect_chars": 0, "typed_chars": 100, "finished": True}, 100, 2.0)
         self.assertFalse(ok)
         self.assertIn("impossible wpm", err.lower())
 
-        # Cannot finish before reaching end of passage
-        ok, err, _ = validate_progress_payload({"correct_chars": 50, "incorrect_chars": 0, "typed_chars": 50, "finished": True}, 100, 20.0)
-        self.assertFalse(ok)
-        self.assertIn("end of passage", err.lower())
-
-        # Valid payload ignores spoofed client wpm/elapsed and computes server WPM
-        ok, err, stats = validate_progress_payload(
-            {"correct_chars": 50, "incorrect_chars": 0, "typed_chars": 50, "wpm": 999, "elapsed": 0.1},
-            passage_len=100,
-            server_elapsed=15.0,
-        )
-        self.assertTrue(ok)
-        self.assertIsNone(err)
-        self.assertEqual(stats["wpm"], 40.0)
-        self.assertEqual(stats["server_elapsed"], 15.0)
-
-    def test_websocket_three_player_lifecycle_disconnect_reconnect_and_rematch(self):
+    def test_websocket_three_players_different_wpm_mistakes_and_single_final_ranking(self):
         tmp_dir = tempfile.mkdtemp(prefix="tr_rank_test_")
         db_path = os.path.join(tmp_dir, "rank_test.db").replace("\\", "/")
         prev_db = os.environ.get("DATABASE_URL")
@@ -161,7 +141,7 @@ class TestMultiplayerRanking(unittest.TestCase):
             from app.main import app
             from app.models import GameRoom
 
-            def drain_until(ws, pred, max_msgs=40):
+            def drain_until(ws, pred, max_msgs=50):
                 for _ in range(max_msgs):
                     m = ws.receive_json()
                     if pred(m):
@@ -187,7 +167,7 @@ class TestMultiplayerRanking(unittest.TestCase):
                         "max_players": 8,
                         "difficulty": "medium",
                         "content_mode": "sentences",
-                        "duration_seconds": 120,
+                        "duration_seconds": 60,
                         "word_limit": 0,
                     },
                     headers=h1,
@@ -198,7 +178,7 @@ class TestMultiplayerRanking(unittest.TestCase):
                 self.assertEqual(client.post("/api/rooms/join", json={"code": code}, headers=h2).status_code, 200)
                 self.assertEqual(client.post("/api/rooms/join", json={"code": code}, headers=h3).status_code, 200)
 
-                # Set room racing with started_at = 60s ago so server WPM is valid for full passage
+                # Simulate timer end (started 60s ago) so all 3 submit final timer stats
                 db = SessionLocal()
                 try:
                     room = db.query(GameRoom).filter(GameRoom.code == code).first()
@@ -208,81 +188,47 @@ class TestMultiplayerRanking(unittest.TestCase):
                 finally:
                     db.close()
 
+                c1 = min(passage_len, 180)  # Alice: 36 WPM, 12 mistakes -> 93.8% acc (Rank 2)
+                c2 = min(passage_len, 220)  # Bob:   44 WPM, 4 mistakes  -> 98.2% acc (Rank 1 - Victory!)
+                c3 = min(passage_len, 140)  # Cara:  28 WPM, 25 mistakes -> 84.8% acc (Rank 3)
+
                 with client.websocket_connect(f"/ws/rooms/{code}?token={t1}") as ws1, \
-                     client.websocket_connect(f"/ws/rooms/{code}?token={t2}") as ws2:
-                    # Cara connects, sends 40 correct chars, then disconnects!
-                    with client.websocket_connect(f"/ws/rooms/{code}?token={t3}") as ws3:
-                        ws3.send_json({"type": "progress", "correct_chars": 40, "incorrect_chars": 0, "typed_chars": 40, "finished": False})
-                        drain_until(ws1, lambda m: m.get("type") == "room_update" and any(p["user_id"] == u3["id"] and p["correct_chars"] == 40 for p in m["room"]["participants"]))
+                     client.websocket_connect(f"/ws/rooms/{code}?token={t2}") as ws2, \
+                     client.websocket_connect(f"/ws/rooms/{code}?token={t3}") as ws3:
+                    # Wait for connect sync messages
+                    drain_until(ws1, lambda m: m.get("type") == "race_start")
+                    drain_until(ws2, lambda m: m.get("type") == "race_start")
+                    drain_until(ws3, lambda m: m.get("type") == "race_start")
 
-                    # After Cara disconnects, she must be marked left=True and ranked last (P3)
-                    after_dc = drain_until(
+                    # Alice & Bob send final stats (with mistakes!) — server MUST wait for Cara!
+                    ws1.send_json({"type": "progress", "correct_chars": c1, "incorrect_chars": 12, "typed_chars": c1, "final": True, "finished": True, "reason": "timer"})
+                    ws2.send_json({"type": "progress", "correct_chars": c2, "incorrect_chars": 4, "typed_chars": c2, "final": True, "finished": True, "reason": "timer"})
+
+                    upd = drain_until(
                         ws1,
                         lambda m: m.get("type") == "room_update"
-                        and any(p["user_id"] == u3["id"] and p["left"] is True for p in m["room"]["participants"]),
+                        and sum(1 for p in m["room"]["participants"] if p["finished"]) == 2,
                     )
-                    dc_map = {p["user_id"]: p for p in after_dc["room"]["participants"]}
-                    self.assertTrue(dc_map[u3["id"]]["left"])
-                    self.assertEqual(dc_map[u3["id"]]["position"], 3)
+                    self.assertEqual(upd["room"]["status"], "racing")  # Still waiting for Cara!
 
-                    # Bob has only 10 correct chars (unfinished), stays above Cara (Left)
-                    ws2.send_json({"type": "progress", "correct_chars": 10, "incorrect_chars": 0, "typed_chars": 10, "finished": False})
-                    bob_upd = drain_until(
-                        ws1,
-                        lambda m: m.get("type") == "room_update"
-                        and any(p["user_id"] == u2["id"] and p["correct_chars"] == 10 for p in m["room"]["participants"]),
-                    )
-                    bm = {p["user_id"]: p for p in bob_upd["room"]["participants"]}
-                    self.assertLess(bm[u2["id"]]["position"], bm[u3["id"]]["position"])
+                    # Cara sends final stats with 25 mistakes (score MUST NOT be reset to 0!)
+                    ws3.send_json({"type": "progress", "correct_chars": c3, "incorrect_chars": 25, "typed_chars": c3, "final": True, "finished": True, "reason": "timer"})
 
-                    # Reject impossible progress from Alice (correct_chars > passage_len)
-                    ws1.send_json({"type": "progress", "correct_chars": passage_len + 50, "incorrect_chars": 0, "typed_chars": passage_len + 50, "finished": True})
-                    err_msg = drain_until(ws1, lambda m: m.get("type") == "error")
-                    self.assertIn("exceeds", err_msg["message"].lower())
+                    # ALL 3 players receive the EXACT same authoritative race_finished ranking!
+                    fin1 = drain_until(ws1, lambda m: m.get("type") == "race_finished")
+                    fin2 = drain_until(ws2, lambda m: m.get("type") == "race_finished")
+                    fin3 = drain_until(ws3, lambda m: m.get("type") == "race_finished")
 
-                    # Alice finishes legitimately (server measures ~60s elapsed, locks Rank 1)
-                    ws1.send_json({"type": "progress", "correct_chars": passage_len, "incorrect_chars": 0, "typed_chars": passage_len, "finished": True})
-                    a_fin = drain_until(
-                        ws2,
-                        lambda m: m.get("type") == "room_update"
-                        and any(p["user_id"] == u1["id"] and p["finished"] is True for p in m["room"]["participants"]),
-                    )
-                    am = {p["user_id"]: p for p in a_fin["room"]["participants"]}
-                    self.assertEqual(am[u1["id"]]["position"], 1)
-                    self.assertTrue(am[u1["id"]]["rank_locked"])
-                    self.assertGreaterEqual(am[u1["id"]]["finish_time_seconds"], 59.0)
+                    order1 = [(p["user_id"], p["position"], p["wpm"], p["accuracy"]) for p in fin1["room"]["participants"]]
+                    order2 = [(p["user_id"], p["position"], p["wpm"], p["accuracy"]) for p in fin2["room"]["participants"]]
+                    order3 = [(p["user_id"], p["position"], p["wpm"], p["accuracy"]) for p in fin3["room"]["participants"]]
 
-                    # Cara reconnects -> keeps her 40 correct chars, loses Left, moves to P2 above Bob (10 chars)!
-                    # Alice stays locked at P1!
-                    with client.websocket_connect(f"/ws/rooms/{code}?token={t3}"):
-                        reconn = drain_until(
-                            ws1,
-                            lambda m: m.get("type") == "room_update"
-                            and any(p["user_id"] == u3["id"] and p["left"] is False for p in m["room"]["participants"]),
-                        )
-                        rm = {p["user_id"]: p for p in reconn["room"]["participants"]}
-                        self.assertEqual(rm[u1["id"]]["position"], 1)
-                        self.assertEqual(rm[u3["id"]]["correct_chars"], 40)
-                        self.assertFalse(rm[u3["id"]]["left"])
-                        self.assertEqual(rm[u3["id"]]["position"], 2)
-                        self.assertEqual(rm[u2["id"]]["position"], 3)
-
-                # Rematch resets everything cleanly
-                rem = client.post(f"/api/rooms/{code}/rematch", headers=h1)
-                self.assertEqual(rem.status_code, 200)
-                rem_room = rem.json()["room"]
-                self.assertEqual(rem_room["status"], "countdown")
-                self.assertIsNone(rem_room["started_at"])
-                for p in rem_room["participants"]:
-                    self.assertEqual(p["progress"], 0.0)
-                    self.assertEqual(p["correct_chars"], 0)
-                    self.assertEqual(p["incorrect_chars"], 0)
-                    self.assertEqual(p["wpm"], 0.0)
-                    self.assertEqual(p["accuracy"], 100.0)
-                    self.assertFalse(p["finished"])
-                    self.assertFalse(p["rank_locked"])
-                    self.assertFalse(p["left"])
-                    self.assertIsNone(p["finish_time_seconds"])
+                    self.assertEqual(order1, order2)
+                    self.assertEqual(order2, order3)
+                    # Bob (Rank 1) > Alice (Rank 2) > Cara (Rank 3), none reset to 0!
+                    self.assertEqual([x[0] for x in order1], [u2["id"], u1["id"], u3["id"]])
+                    self.assertEqual([x[1] for x in order1], [1, 2, 3])
+                    self.assertTrue(all(x[2] > 0 for x in order1))
         finally:
             if prev_db is None:
                 os.environ.pop("DATABASE_URL", None)

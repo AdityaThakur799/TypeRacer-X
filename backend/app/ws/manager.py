@@ -21,6 +21,7 @@ class ConnectionManager:
         self.bot_tasks: Dict[str, asyncio.Task] = {}
         self.countdown_tasks: Dict[str, asyncio.Task] = {}
         self.countdown_state: Dict[str, dict] = {}
+        self.finalize_tasks: Dict[str, asyncio.Task] = {}
 
     async def connect(self, room_code: str, user_id: int, ws: WebSocket) -> None:
         await ws.accept()
@@ -63,13 +64,13 @@ class ConnectionManager:
                 .first()
             )
             if not part or part.finished:
-                # Finished players keep their locked rank untouched!
                 return
             part.disconnected = True
             recalculate_ranks(room.participants)
 
             all_done = all(p.finished or p.disconnected for p in room.participants)
             if all_done:
+                self.cancel_finalize(code)
                 room.status = "finished"
                 room.finished_at = datetime.now(timezone.utc)
             db.commit()
@@ -87,6 +88,58 @@ class ConnectionManager:
         task = self.bot_tasks.pop(code, None)
         if task and not task.done():
             task.cancel()
+
+    def cancel_finalize(self, room_code: str) -> None:
+        code = room_code.upper()
+        task = self.finalize_tasks.pop(code, None)
+        if task and not task.done():
+            task.cancel()
+
+    def schedule_finalize(self, room_code: str, timeout_seconds: float = 5.0) -> None:
+        """Waits briefly for all connected players to submit final stats,
+        then broadcasts ONE authoritative final ranking to everyone.
+        """
+        code = room_code.upper()
+        existing = self.finalize_tasks.get(code)
+        if existing and not existing.done():
+            return
+        self.finalize_tasks[code] = asyncio.create_task(self._finalize_after(code, timeout_seconds))
+
+    async def _finalize_after(self, room_code: str, timeout_seconds: float) -> None:
+        try:
+            await asyncio.sleep(max(0.5, timeout_seconds))
+            await self.finalize_room(room_code)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.exception("Finalize timer error in room %s: %s", room_code, exc)
+        finally:
+            self.finalize_tasks.pop(room_code, None)
+
+    async def finalize_room(self, room_code: str) -> None:
+        code = room_code.upper()
+        self.cancel_finalize(code)
+        serialized = None
+        db = SessionLocal()
+        try:
+            room = db.query(GameRoom).filter(GameRoom.code == code).first()
+            if not room or room.status == "finished":
+                return
+            recalculate_ranks(room.participants)
+            for p in room.participants:
+                if not p.disconnected:
+                    p.finished = True
+                    p.rank_locked = True
+            room.status = "finished"
+            room.finished_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(room)
+            serialized = serialize_room(room, db)
+        finally:
+            db.close()
+
+        if serialized is not None:
+            await self.broadcast(code, {"type": "race_finished", "room": serialized})
 
     async def send_personal(self, ws: WebSocket, message: dict) -> None:
         try:

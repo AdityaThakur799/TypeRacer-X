@@ -111,8 +111,12 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
     settings.camera_angle || 'chase'
   );
   const [summary, setSummary] = useState<RaceFinishSummary | null>(null);
+  const [awaitingFinalResults, setAwaitingFinalResults] = useState(false);
   const [showAudioMixer, setShowAudioMixer] = useState(false);
   const [roomParticipants, setRoomParticipants] = useState<RoomParticipant[]>(config.room?.participants || []);
+  const pendingSummaryRef = useRef<RaceFinishSummary | null>(null);
+  const lastRaceFinishedRef = useRef<RoomParticipant[] | null>(null);
+  const finalizeFallbackTimerRef = useRef<number | null>(null);
 
   // Lightweight throttled HUD state (updated ~8Hz so React never stalls 3D rendering!)
   const [hud, setHud] = useState({
@@ -474,6 +478,13 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
             physicsRef.current.playerSpeedKmh = 0;
             physicsRef.current.playerAccelState = 'cruise';
             physicsRef.current.playerProgress = 0;
+            if (finalizeFallbackTimerRef.current !== null) {
+              window.clearTimeout(finalizeFallbackTimerRef.current);
+              finalizeFallbackTimerRef.current = null;
+            }
+            pendingSummaryRef.current = null;
+            lastRaceFinishedRef.current = null;
+            setAwaitingFinalResults(false);
             setSummary(null);
             setPassage(msg.room.passage_text || '');
             passageRef.current = msg.room.passage_text || '';
@@ -497,6 +508,11 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
             return;
           }
 
+          if (msg.type === 'error') {
+            console.warn('[MP WS]', msg.message);
+            return;
+          }
+
           if (msg.room?.passage_text && !passageRef.current) {
             setPassage(msg.room.passage_text);
             passageRef.current = msg.room.passage_text;
@@ -505,24 +521,51 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
             const participants: RoomParticipant[] = msg.room.participants;
             syncRemoteParticipants(participants);
 
-            // Keep results modal synced strictly to the authoritative server standings!
-            if (msg.type === 'room_update' || msg.type === 'race_finished') {
+            if (msg.type === 'race_finished') {
+              // Authoritative ONE final ranking from the server for EVERY player!
+              lastRaceFinishedRef.current = participants;
+              if (finalizeFallbackTimerRef.current !== null) {
+                window.clearTimeout(finalizeFallbackTimerRef.current);
+                finalizeFallbackTimerRef.current = null;
+              }
               const serverMe = participants.find((p) => p.user_id === user?.id);
-              setSummary((prev) => {
-                if (!prev) return prev;
-                return {
-                  ...prev,
+              const base = pendingSummaryRef.current;
+              setAwaitingFinalResults(false);
+              if (base) {
+                const finalPos = serverMe ? serverMe.position : base.position;
+                setSummary({
+                  ...base,
                   standings: participants,
                   totalPlayers: participants.length,
-                  position: serverMe ? serverMe.position : prev.position,
-                  wpm: serverMe && serverMe.finished ? serverMe.wpm : prev.wpm,
-                  accuracy: serverMe && serverMe.finished ? serverMe.accuracy : prev.accuracy,
+                  position: finalPos,
+                  wpm: serverMe ? serverMe.wpm : base.wpm,
+                  accuracy: serverMe ? serverMe.accuracy : base.accuracy,
+                  correctChars: serverMe && serverMe.correct_chars != null ? serverMe.correct_chars : base.correctChars,
                   durationSeconds:
-                    serverMe && serverMe.finished && serverMe.finish_time_seconds != null
+                    serverMe && serverMe.finish_time_seconds != null
                       ? serverMe.finish_time_seconds
-                      : prev.durationSeconds,
-                };
-              });
+                      : base.durationSeconds,
+                });
+                soundEngine.playFinish(finalPos === 1);
+              } else {
+                setSummary((prev) => {
+                  if (!prev) return prev;
+                  const finalPos = serverMe ? serverMe.position : prev.position;
+                  return {
+                    ...prev,
+                    standings: participants,
+                    totalPlayers: participants.length,
+                    position: finalPos,
+                    wpm: serverMe ? serverMe.wpm : prev.wpm,
+                    accuracy: serverMe ? serverMe.accuracy : prev.accuracy,
+                    correctChars: serverMe && serverMe.correct_chars != null ? serverMe.correct_chars : prev.correctChars,
+                    durationSeconds:
+                      serverMe && serverMe.finish_time_seconds != null
+                        ? serverMe.finish_time_seconds
+                        : prev.durationSeconds,
+                  };
+                });
+              }
             }
           }
 
@@ -624,7 +667,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
     let standings: RoomParticipant[] | undefined;
 
     if (isMultiplayer) {
-      // Send exact character counts so the SERVER computes WPM, accuracy, finish time, and rank!
+      // Send exact character counts + final=true so the server computes net WPM, accuracy & ONE final ranking!
       const serverMe = roomParticipants.find((p) => p.user_id === user?.id);
       const isFullFinish = typed.length >= text.length && text.length > 0;
       if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -634,11 +677,12 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
             correct_chars: finalCorrect,
             incorrect_chars: totalMistakesRef.current,
             typed_chars: typed.length,
-            finished: isFullFinish,
+            final: true,
+            finished: true,
+            reason: isFullFinish ? 'passage' : 'timer',
           })
         );
       }
-      // Show latest server-ordered snapshot immediately; server room_update/race_finished updates it authoritatively!
       standings = [...roomParticipants].sort((a, b) => a.position - b.position);
       position = serverMe ? serverMe.position : 1;
       totalPlayers = Math.max(1, standings.length);
@@ -732,7 +776,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
       }
     }
 
-    setSummary({
+    const builtSummary: RaceFinishSummary = {
       wpm: computedWpm,
       rawWpm: computedRaw,
       accuracy: computedAcc,
@@ -752,7 +796,43 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
       isGuest,
       isPractice,
       weakKeyComparisons,
-    });
+    };
+
+    if (isMultiplayer) {
+      if (lastRaceFinishedRef.current) {
+        const finalParts = lastRaceFinishedRef.current;
+        const serverMe = finalParts.find((p) => p.user_id === user?.id);
+        const finalPos = serverMe ? serverMe.position : builtSummary.position;
+        setAwaitingFinalResults(false);
+        setSummary({
+          ...builtSummary,
+          standings: finalParts,
+          totalPlayers: finalParts.length,
+          position: finalPos,
+          wpm: serverMe ? serverMe.wpm : builtSummary.wpm,
+          accuracy: serverMe ? serverMe.accuracy : builtSummary.accuracy,
+          correctChars: serverMe && serverMe.correct_chars != null ? serverMe.correct_chars : builtSummary.correctChars,
+          durationSeconds:
+            serverMe && serverMe.finish_time_seconds != null
+              ? serverMe.finish_time_seconds
+              : builtSummary.durationSeconds,
+        });
+      } else {
+        // Wait for the server's single authoritative `race_finished` broadcast before opening ResultsModal
+        // so all players see the EXACT same ranking (and only Rank 1 sees "Victory!").
+        pendingSummaryRef.current = builtSummary;
+        setAwaitingFinalResults(true);
+        if (finalizeFallbackTimerRef.current !== null) {
+          window.clearTimeout(finalizeFallbackTimerRef.current);
+        }
+        finalizeFallbackTimerRef.current = window.setTimeout(() => {
+          setAwaitingFinalResults(false);
+          setSummary((prev) => prev || pendingSummaryRef.current);
+        }, 11000);
+      }
+    } else {
+      setSummary(builtSummary);
+    }
   }, [config, isGuest, isMultiplayer, isWeakKeysMode, mapName, refreshUser, roomParticipants, sessionId, user, weakKeyBaseline]);
 
   // 60 FPS RequestAnimationFrame Physics Loop (zero React re-render lag!) + Throttled 10Hz HUD updater
@@ -1514,6 +1594,39 @@ export const RaceArena: React.FC<RaceArenaProps> = ({ config, onExit, onStartWea
                   {!isMultiplayer && <span className="hidden sm:inline text-slate-400">Tab + Enter to restart</span>}
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {awaitingFinalResults && !summary && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md p-4">
+          <div className="w-full max-w-md glass-panel rounded-3xl p-6 border border-slate-700/60 text-center space-y-4">
+            <div className="text-xs font-mono uppercase tracking-widest text-sky-400">Calculating Final Standings</div>
+            <h2 className="text-xl font-display font-bold text-white">Waiting for all racers to finish...</h2>
+            <div className="space-y-2 text-left">
+              {roomParticipants.map((p) => {
+                const isLeft = Boolean(p.disconnected || p.left);
+                return (
+                  <div
+                    key={p.user_id}
+                    className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-900/75 border border-slate-800 text-xs"
+                  >
+                    <span className="font-medium text-white truncate">{p.display_name}</span>
+                    <span
+                      className={`font-mono px-2 py-0.5 rounded ${
+                        isLeft
+                          ? 'bg-rose-500/20 text-rose-300'
+                          : p.finished
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-amber-500/20 text-amber-300'
+                      }`}
+                    >
+                      {isLeft ? 'Left' : p.finished ? 'Done' : 'Typing...'}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>

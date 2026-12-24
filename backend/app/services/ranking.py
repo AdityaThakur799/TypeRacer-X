@@ -1,11 +1,10 @@
-"""Authoritative server-side multiplayer ranking, WPM calculation, and validation."""
+"""Authoritative server-side multiplayer ranking, net WPM calculation, and validation."""
 import math
 from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
 MAX_POSSIBLE_WPM = 250.0
 MIN_FINISH_SECONDS = 0.5
-TIE_TIME_EPSILON = 0.01  # Finish times rounded to 0.01s; equal rounded values trigger tie-breaker
 
 
 def _to_finite_int(val, name: str) -> Tuple[Optional[int], Optional[str]]:
@@ -38,7 +37,7 @@ def compute_server_elapsed(started_at: Optional[datetime], now: Optional[datetim
 
 
 def compute_wpm(correct_chars: int, elapsed_seconds: float) -> float:
-    """Exact server formula: (correct characters / 5) / minutes."""
+    """Exact server net WPM formula: (correct characters / 5) / minutes."""
     if correct_chars <= 0 or elapsed_seconds <= 0:
         return 0.0
     minutes = elapsed_seconds / 60.0
@@ -58,15 +57,15 @@ def validate_progress_payload(
     server_elapsed: float,
     max_duration_seconds: int = 600,
 ) -> Tuple[bool, Optional[str], Optional[Dict]]:
-    """Validates a client progress message and computes authoritative stats on the server.
+    """Validates a client progress/final message and computes authoritative server stats.
 
-    Never trusts client-submitted WPM, accuracy, progress, or elapsed finish time.
+    Mistakes never reset a player's score to 0.
+    Accepts `final=True` when either the full passage is completed OR the timer ends.
     """
     passage_len = max(1, int(passage_len))
     if server_elapsed < 0 or not math.isfinite(server_elapsed):
         return False, "Invalid server race clock", None
 
-    # Accept explicit correct_chars / incorrect_chars (required for exact server scoring)
     if "correct_chars" not in msg:
         return False, "Missing correct_chars", None
 
@@ -78,15 +77,15 @@ def validate_progress_payload(
     if err or incorrect_chars is None:
         return False, err or "Invalid incorrect_chars", None
 
-    # Reject impossible character counts
     if correct_chars > passage_len:
         return False, "correct_chars exceeds passage length", None
 
-    max_incorrect = max(passage_len * 3, 200)
+    # Allow generous cumulative mistake counts (e.g. player made many typos and corrected them)
+    # so mistakes never cause a player's valid score to be rejected or reset to 0.
+    max_incorrect = max(passage_len * 10, 500)
     if incorrect_chars > max_incorrect:
-        return False, "incorrect_chars exceeds allowed limit", None
+        incorrect_chars = max_incorrect
 
-    # Optional typed_chars allows accurate progress even if player has Backspace'd or hit typos
     if "typed_chars" in msg and msg.get("typed_chars") is not None:
         typed_chars, err = _to_finite_int(msg.get("typed_chars"), "typed_chars")
         if err or typed_chars is None:
@@ -98,33 +97,38 @@ def validate_progress_payload(
     else:
         typed_chars = min(passage_len, correct_chars + incorrect_chars)
 
-    # Check client-submitted finished flag strictly against passage length & server clock
-    wants_finish = bool(msg.get("finished", False))
-    if wants_finish:
-        if typed_chars < passage_len:
-            return False, "Cannot finish before reaching end of passage", None
-        if server_elapsed < MIN_FINISH_SECONDS:
-            return False, "Finish time is impossibly fast", None
-        finish_wpm = compute_wpm(correct_chars, server_elapsed)
-        if finish_wpm > MAX_POSSIBLE_WPM:
-            return False, f"Impossible WPM detected ({finish_wpm})", None
-    else:
-        # Guard against impossible live bursts once at least 1s has elapsed
-        if server_elapsed >= 1.0:
-            check_wpm = compute_wpm(correct_chars, server_elapsed)
-            if check_wpm > MAX_POSSIBLE_WPM:
-                return False, f"Impossible WPM detected ({check_wpm})", None
-        elif correct_chars > 20:
-            # More than 20 correct chars in < 1 second (> 240 WPM) is impossible
-            return False, "Impossible typing speed detected", None
+    reason = str(msg.get("reason", "")).lower().strip()
+    is_final = bool(msg.get("final", False) or msg.get("finished", False))
+    completed_passage = typed_chars >= passage_len
+    is_timer_end = reason == "timer"
 
-    # Clamp effective elapsed denominator to >= 1.0s for smooth live WPM on the very first key
-    wpm_elapsed = server_elapsed if wants_finish else max(server_elapsed, 1.0)
-    wpm = compute_wpm(correct_chars, min(wpm_elapsed, float(max_duration_seconds) + 60.0))
+    if is_final and not is_timer_end and not completed_passage:
+        # Allow a player submitting final stats when the server clock is near/past race end
+        if server_elapsed < max(0.0, float(max_duration_seconds) - 2.0):
+            return False, "Cannot finish before reaching end of passage", None
+
+    if is_final and completed_passage and server_elapsed < MIN_FINISH_SECONDS:
+        return False, "Finish time is impossibly fast", None
+
+    # Reject genuinely impossible speeds (> 250 net WPM)
+    if server_elapsed >= 1.0:
+        check_wpm = compute_wpm(correct_chars, min(server_elapsed, float(max_duration_seconds) + 10.0))
+        if check_wpm > MAX_POSSIBLE_WPM:
+            return False, f"Impossible WPM detected ({check_wpm})", None
+    elif correct_chars > 20:
+        return False, "Impossible typing speed detected", None
+
+    # Use capped race duration for final timer stats so network lag doesn't artificially lower WPM
+    if is_final and (is_timer_end or server_elapsed > float(max_duration_seconds)):
+        wpm_elapsed = max(1.0, min(server_elapsed, float(max_duration_seconds)))
+    elif is_final and completed_passage:
+        wpm_elapsed = max(MIN_FINISH_SECONDS, server_elapsed)
+    else:
+        wpm_elapsed = max(1.0, min(server_elapsed, float(max_duration_seconds)))
+
+    wpm = compute_wpm(correct_chars, wpm_elapsed)
     accuracy = compute_accuracy(correct_chars, incorrect_chars)
-    progress = round(min(100.0, (typed_chars / passage_len) * 100.0), 1)
-    if wants_finish:
-        progress = 100.0
+    progress = 100.0 if completed_passage else round(min(100.0, (typed_chars / passage_len) * 100.0), 1)
 
     return True, None, {
         "correct_chars": correct_chars,
@@ -133,78 +137,40 @@ def validate_progress_payload(
         "wpm": wpm,
         "accuracy": accuracy,
         "progress": progress,
-        "finished": wants_finish,
-        "server_elapsed": round(server_elapsed, 2),
+        "finished": is_final,
+        "completed_passage": completed_passage,
+        "is_timer_end": is_timer_end,
+        "server_elapsed": round(min(server_elapsed, float(max_duration_seconds) + 5.0), 2),
     }
 
 
-def _participant_finish_time(p) -> float:
-    val = getattr(p, "finish_time_seconds", None)
-    if val is None:
-        return float("inf")
-    return float(val)
-
-
 def recalculate_ranks(participants: Iterable) -> List:
-    """Authoritative server ranking algorithm.
+    """Authoritative server ranking by NET WPM (highest first), then ACCURACY (highest first).
 
     Rules enforced:
-    1. Finishers rank above all unfinished players.
-    2. Finishers are ordered by server finish_time_seconds (fastest = Rank 1).
-    3. Exact finish time ties break by higher accuracy, then higher WPM.
-    4. Finished players keep their rank order locked relative to other non-tied finishers.
-    5. Unfinished active players rank below finishers by correct_chars desc, then accuracy desc.
-    6. Disconnected unfinished players ("Left") always rank last, ordered by correct_chars desc, then accuracy desc.
+    1. Connected players rank above disconnected ("Left") players.
+    2. Ranked strictly by net WPM descending, then accuracy descending.
+    3. Deterministic tie-break: correct_chars descending, then user_id ascending.
+    4. Disconnected players ("Left") are ALWAYS placed last.
     """
     items = list(participants)
     if not items:
         return []
 
-    finishers = [p for p in items if getattr(p, "finished", False)]
-    active_unfinished = [
-        p for p in items
-        if not getattr(p, "finished", False) and not getattr(p, "disconnected", False)
-    ]
-    left_unfinished = [
-        p for p in items
-        if not getattr(p, "finished", False) and getattr(p, "disconnected", False)
-    ]
+    connected = [p for p in items if not getattr(p, "disconnected", False)]
+    left = [p for p in items if getattr(p, "disconnected", False)]
 
-    # Finishers: sort by rounded server finish time asc, then accuracy desc, then WPM desc,
-    # then previous position asc (preserves already-assigned order when fully tied), then user_id asc.
-    finishers.sort(
-        key=lambda p: (
-            round(_participant_finish_time(p), 2),
-            -float(getattr(p, "accuracy", 0.0)),
-            -float(getattr(p, "wpm", 0.0)),
-            int(getattr(p, "position", 999999)),
-            int(getattr(p, "user_id", 0)),
-        )
+    sort_key = lambda p: (
+        -round(float(getattr(p, "wpm", 0.0)), 1),
+        -round(float(getattr(p, "accuracy", 0.0)), 1),
+        -int(getattr(p, "correct_chars", 0)),
+        int(getattr(p, "user_id", 0)),
     )
 
-    # Unfinished active players: correct_chars desc, then accuracy desc, then progress desc, then user_id asc
-    active_unfinished.sort(
-        key=lambda p: (
-            -int(getattr(p, "correct_chars", 0)),
-            -float(getattr(p, "accuracy", 0.0)),
-            -float(getattr(p, "progress", 0.0)),
-            int(getattr(p, "user_id", 0)),
-        )
-    )
+    connected.sort(key=sort_key)
+    left.sort(key=sort_key)
 
-    # Disconnected unfinished players ("Left"): placed LAST, same tie-break order among themselves
-    left_unfinished.sort(
-        key=lambda p: (
-            -int(getattr(p, "correct_chars", 0)),
-            -float(getattr(p, "accuracy", 0.0)),
-            -float(getattr(p, "progress", 0.0)),
-            int(getattr(p, "user_id", 0)),
-        )
-    )
-
-    ordered = finishers + active_unfinished + left_unfinished
+    ordered = connected + left
     for idx, p in enumerate(ordered):
         p.position = idx + 1
-        if getattr(p, "finished", False):
-            p.rank_locked = True
     return ordered
